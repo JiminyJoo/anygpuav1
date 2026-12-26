@@ -52,6 +52,18 @@ void chooseQuantizer(int activity){
     // as well: one odd frame must not starve the following ones.
     int density=logOf(budget)-logOf(CW*CH)+61;     // 0 at about 8 Mbps in 1080p60
     int last=int(a[CTRL+C_BASE]),lo=max(clamp(88-density*5/16,8,140),last-(last>150?8:3));
+    // Sudden texture increases invalidate the old slope and P models.
+    // Budget the new key and its first predictions before observing their sizes.
+    if(layer==0u && p.inter!=0u){
+        int jump=activity-int(a[CTRL+C_KEY_TEXTURE]);
+        if(jump>48){
+            lo=max(lo,clamp(172-density*5/16,80,225));
+            a[CTRL+C_SEEN]=0u;
+        }
+    }
+    // Avoid spending the reserve on successive refinements of an unchanged key.
+    if(layer!=0u && a[CTRL+C_SAD]<UNITS*4u)
+        lo=max(lo,int(a[CTRL+C_KEY_Q])-4);
     int hi=last==0?255:clamp(last+16,lo,255);
     while(lo<hi){
         int q=(lo+hi)>>1;
@@ -100,6 +112,10 @@ void finishFrame(){
     host[H_KEY]=isInter()?0u:1u;
     if(isInter())a[CTRL+C_SAD_AVG]=keyDistance()==1u?sad:(a[CTRL+C_SAD_AVG]*3u+sad)>>2;
     if(p.kbps==0u)return;
+    if(!isInter()){
+        a[CTRL+C_KEY_TEXTURE]=uint(textureActivity());
+        a[CTRL+C_KEY_Q]=uint(q);
+    }
     int budget=int(frameBudget());
     a[CTRL+C_DEBT]=uint(clamp(int(a[CTRL+C_DEBT])+int(bytes)-budget,-30*budget,240*budget));
     uint layer=layerOf(keyDistance()),seen=a[CTRL+C_SEEN];

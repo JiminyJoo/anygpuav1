@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Solo GPU AV2 verification: conformance on both GPUs, quality against AV1 Phase 11, speed and latency.
 
-  python tools/solo_av2_verify.py                    every section, then comparison.json
+  python tools/solo_av2_verify.py --baseline build/av2-1   all sections, then comparison.json
   python tools/solo_av2_verify.py edges tools        only those sections
   python tools/solo_av2_verify.py merge              combine finished sections
 
 Needs build/solo_av2, build/dav2d/tools/dav2d and FFmpeg with libvmaf. Timing sections (speed0,
-speed1, pipe) need an otherwise idle machine; the rest may run side by side.
+speed1, rtx_1080p_16x8, pipe, pipe_variants) need an otherwise idle machine; the rest may run side by side.
 """
 import argparse
 import concurrent.futures as futures
@@ -18,6 +18,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -31,7 +32,10 @@ from solo_phase9 import bd_rate
 EXE = ".exe" if os.name == "nt" else ""
 ENCODER = ROOT / f"build/solo_av2{EXE}"
 DECODER = ROOT / f"build/dav2d/tools/dav2d{EXE}"
-OUT = ROOT / "results/solo-av2-phase1"
+OUT = ROOT / "results/solo-av2-phase2"
+PHASE1 = ROOT / "results/solo-av2-phase1/comparison.json"
+BASELINE = ROOT / "build/av2-1"
+FAST_TOOLS = {0: 199, 1: 197}
 PHASE11 = ROOT / "results/solo-phase11/comparison.json"
 GPU = {0: "rtx", 1: "radeon"}
 CLIPS = ("captureB", "captureA")
@@ -120,6 +124,10 @@ def proof(work, yuv, w, h, frames, gpu, *extra, validate=True):
     if recon.stat().st_size != w * h * 3 // 2 * frames or sha(recon) != sha(dec):
         raise RuntimeError(f"{w}x{h} gpu {gpu} {extra}: reconstruction differs from dav2d")
     out = sha(obu), keys, sha(dec), obu.stat().st_size
+    for path in (("--scalar-range",), ("--low-latency",), ("--scalar-range", "--low-latency")):
+        r = encode(yuv, work / "alternate.obu", w, h, frames, gpu, "--quiet", *extra, *path)
+        if r.stderr.strip() or sha(work / "alternate.obu") != out[0]:
+            raise RuntimeError(f"{w}x{h} gpu {gpu} {extra} {path}: execution modes differ {r.stderr[-800:]}")
     shutil.rmtree(work)
     return out
 
@@ -137,18 +145,26 @@ def scaled_clip(path, w, h, parts):
 
 def matrix(label, cases):
     """cases: {name: (yuv, w, h, frames, extra)}. Both GPUs, validated, bit exact and identical."""
-    def job(case):
-        name, dev = case
-        yuv, w, h, frames, extra = cases[name]
-        return proof(OUT / f"tmp-{label}-{name}-{dev}", yuv, w, h, frames, dev, *extra)
-    with futures.ThreadPoolExecutor(4) as pool:
-        rows = dict(zip([(n, d) for n in cases for d in GPU], pool.map(job, [(n, d) for n in cases for d in GPU])))
+    def device(dev):
+        rows = {}
+        # Serialize each device's jobs so variants can reuse one private cache.
+        with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+            for name, (yuv, w, h, frames, extra) in cases.items():
+                cache = pathlib.Path(tmp) / f"{w}x{h}.cache"
+                rows[name] = proof(OUT / f"tmp-{label}-{name}-{dev}", yuv, w, h, frames,
+                                   dev, *extra, "--cache", cache)
+                print(f"  {GPU[dev]} {name} verified", flush=True)
+        return rows
+    with futures.ThreadPoolExecutor(len(GPU)) as pool:
+        devices = dict(zip(GPU, pool.map(device, GPU)))
+    rows = {(n, d): devices[d][n] for n in cases for d in GPU}
     out = {}
     for name, (_, w, h, frames, extra) in cases.items():
         (a, keys, pixels, size), b = rows[name, 0], rows[name, 1]
-        expect(a == b[0], f"{label} {name}: {w}x{h} {' '.join(map(str, extra))} RTX = Radeon, recon = dav2d, {keys} key, {a[:12]}")
+        expect(rows[name, 0] == b, f"{label} {name}: {w}x{h} {' '.join(map(str, extra))} RTX = Radeon, recon = dav2d, {keys} key, {a[:12]}")
         out[name] = {"size": [w, h], "frames": frames, "options": " ".join(map(str, extra)), "bytes": size, "key_frames": keys,
-                     "obu_sha256": a, "yuv_sha256": pixels, "gpus": list(GPU.values()), "validation_messages": 0}
+                     "obu_sha256": a, "yuv_sha256": pixels, "gpus": list(GPU.values()), "validation_messages": 0,
+                     "identical_modes": ["cooperative-2", "scalar-2", "cooperative-1", "scalar-1"]}
     return out
 
 
@@ -162,10 +178,24 @@ def edges():
         scaled_clip(yuv, w, h, (("captureB", 60 + k, 11), ("captureA", 200 + k, 7)))
         cases[f"{w}x{h}-q"] = (yuv, w, h, 18, ("--q", 60 + k * 12))
         cases[f"{w}x{h}-kbps"] = (yuv, w, h, 18, ("--kbps", max(60, w * h * 60 * 8 // 125000), "--gop", 9 + k % 3 * 6))
+    w, h = 3840, 2160
+    yuv = work / "4k.yuv"
+    scaled_clip(yuv, w, h, (("captureB", 20, 5),))
+    cases["4k-q"] = (yuv, w, h, 5, ("--q", 126))
+    cases["4k-kbps"] = (yuv, w, h, 5, ("--kbps", 24000))
     out = matrix("edges", cases)
     shutil.rmtree(work)
     expect(any(v["key_frames"] == 2 and "--q" in v["options"] for v in out.values()), "a scene cut became a key frame")
     return out
+
+
+def latency_cases(wide):
+    cases = {f"fast{mask}-{grid}": (wide, 1280, 720, 6, ("--tools", mask, "--tiles", grid, "--fps", 30, "--kbps", 5000))
+             for mask, grid in ((197, "16x8"), (196, "16x8"), (196, "8x8"), (183, "16x8"))}
+    for mask in (197, 196):
+        cases[f"key-budget-{mask}"] = (wide, 1280, 720, 6, ("--tools", mask, "--tiles", "16x8", "--fps", 30,
+                                                          "--kbps", 5000, "--gop", 3, "--key-budget-pct", 50))
+    return cases
 
 
 def tools():
@@ -182,6 +212,10 @@ def tools():
     scaled_clip(long, 192, 104, (("captureB", 0, 300), ("captureA", 0, 300)))
     cases["long"] = (long, 192, 104, 600, ("--kbps", 300, "--gop", 1000))   # order hints wrap after 256
     cases.update({f"tiles{t}": (wide, 1280, 720, 6, ("--q", 120, "--tiles", t)) for t in ("1x1", "2x2", "8x1", "1x8", "4x4", "8x8")})
+    cases.update({f"coding{t}": (small, 320, 180, 12, ("--q", 145, "--tools", t))
+                  for t in (11, 19, 35, 27, 43, 51, 59, 135, 143, 159, 191, 197, 199, 255)})
+    cases["tiles16x8"] = (wide, 1280, 720, 6, ("--q", 120, "--tiles", "16x8"))
+    cases.update(latency_cases(wide))
     out = matrix("tools", cases)
     shutil.rmtree(work)
     return out
@@ -206,12 +240,12 @@ def score(obu, yuv, work, frames, w=1920, h=1080):
     return row
 
 
-def curves(label, clips, frames, mode, points):
+def curves(label, clips, frames, mode, points, *extra):
     def job(case):
         clip, value = case
         work = OUT / f"tmp-{label}-{clip}-{value}"
         work.mkdir(parents=True, exist_ok=True)
-        encode(clips[clip], work / "s.obu", 1920, 1080, frames, 0, f"--{mode}", value, "--quiet")
+        encode(clips[clip], work / "s.obu", 1920, 1080, frames, 0, f"--{mode}", value, "--quiet", *extra)
         row = score(work / "s.obu", clips[clip], work, frames)
         shutil.rmtree(work)
         print(f"  {clip:9s} {mode} {value:5d}: {row['mbps']:7.3f} Mbps VMAF={row['vmaf']:7.3f} Y={row['psnr_y']:6.3f} "
@@ -239,7 +273,8 @@ def quality():
     """The published Phase 11 clips, frames, rates and metrics."""
     clips = {c: ROOT / f"build/real/{c}.yuv" for c in CLIPS}
     old = json.loads(PHASE11.read_text(encoding="utf-8"))
-    refs = {c: {"av1_phase11": old["quality"][c], "svt_av1_p11": old["references"][c]["svt"]} for c in CLIPS}
+    previous = json.loads(PHASE1.read_text(encoding="utf-8"))["quality"]["points"]
+    refs = {c: {"av2_phase1": previous[c], "av1_phase11": old["quality"][c], "svt_av1_p11": old["references"][c]["svt"]} for c in CLIPS}
     points = curves("quality", clips, 180, "kbps", RATES)
     return {"frames": 180, "points": points, "bd": compare(points, refs), "fixed_q": curves("fixed", clips, 180, "q", QUANTIZERS)}
 
@@ -268,9 +303,66 @@ def generated():
     for c, path in clips.items():
         expect(sha(path)[:16] == old["inputs"][c], f"{c} is the clip Phase 11 was scored on")
     points = curves("generated", clips, 120, "kbps", RATES)
-    out = {"frames": 120, "points": points, "bd": compare(points, {c: {"av1_phase11": old["points"][c]["p11"]} for c in names})}
+    previous = json.loads(PHASE1.read_text(encoding="utf-8"))["generated"]["points"]
+    refs = {c: {"av2_phase1": previous[c], "av1_phase11": old["points"][c]["p11"]} for c in names}
+    out = {"frames": 120, "points": points, "bd": compare(points, refs)}
     shutil.rmtree(work)
     return out
+
+
+def ablation():
+    """Successive coding tools at the default tile layout, before RDOQ."""
+    with tempfile.TemporaryDirectory(dir=OUT) as folder:
+        clips = {c: ROOT / f"build/real/{c}.yuv" for c in CLIPS}
+        synthetic = {c: make_clip(pathlib.Path(folder), c) for c in ("pattern", "motion", "zoom")}
+        return {str(mask): {**curves(f"ab{mask}", clips, 180, "kbps", RATES, "--tools", mask),
+                            **curves(f"ab{mask}", synthetic, 120, "kbps", RATES, "--tools", mask)}
+                for mask in (135, 143, 159)}
+
+
+def blind():
+    """Two held-out FFmpeg sources, scored after freezing the quality preset."""
+    import solo_phase11 as av1
+    baseline = BASELINE / ENCODER.name
+    if not baseline.exists():
+        raise RuntimeError("use --baseline DIR with the AV2-1 host, shader and tables")
+    expected = json.loads(PHASE1.read_text(encoding="utf-8"))["standalone"]
+    for name, digest in expected.items():
+        expect(sha(BASELINE / name) == digest, f"published AV2-1 {name}")
+    sources = {"fractal": "mandelbrot=size=1920x1080:rate=60:end_pts=240,format=yuv420p",
+               "grain": "testsrc2=size=1920x1080:rate=60,noise=alls=12:allf=t+u:all_seed=87421,format=yuv420p"}
+    with tempfile.TemporaryDirectory(dir=OUT) as temp:
+        work = pathlib.Path(temp)
+        clips = {}
+        for name, source in sources.items():
+            path = work / (name + ".yuv")
+            run(["ffmpeg", "-v", "error", "-filter_threads", 1, "-f", "lavfi", "-i", source,
+                 "-frames:v", 120, "-threads", 1, "-f", "rawvideo", path])
+            clips[name] = path
+        def job(key):
+            c, enc, kbps = key
+            folder = work / f"{c}-{enc}-{kbps}"
+            folder.mkdir()
+            if enc == "av1_phase11":
+                ivf = av1.encode(folder, clips[c], 1920, 1080, 120, 0, kbps, av1.P11, warmup=4)[3]
+                row = av1.score(ivf, clips[c], folder, 120)
+            else:
+                obu = folder / "s.obu"
+                run([baseline if enc == "av2_phase1" else ENCODER, clips[c], obu, 1920, 1080, 120, "--kbps", kbps],
+                    env={k: v for k, v in os.environ.items() if not k.startswith("SOLO_")})
+                row = score(obu, clips[c], folder, 120)
+            shutil.rmtree(folder)
+            print(c, enc, kbps, row["mbps"], row["vmaf"], flush=True)
+            return row
+        names = ("av1_phase11", "av2_phase1", "av2_phase2")
+        keys = [(c, n, r) for c in clips for n in names for r in RATES]
+        with futures.ThreadPoolExecutor(3) as pool:
+            rows = dict(zip(keys, pool.map(job, keys)))
+        points = {c: {n: {str(r): rows[c, n, r] for r in RATES} for n in names} for c in clips}
+        bd = compare({c: points[c]["av2_phase2"] for c in clips},
+                     {c: {n: points[c][n] for n in names[:2]} for c in clips})
+        return {"frames": 120, "sources": sources, "inputs": {c: sha(x) for c, x in clips.items()},
+                "points": points, "bd": bd}
 
 
 def hd_clip(work, clip, h):
@@ -286,8 +378,9 @@ def hd_clip(work, clip, h):
 
 
 def speed(dev):
-    """Five-run medians, two frames in flight and one."""
+    """Five-run speed medians, plus a quality-mode timing and decoded fast-mode scores."""
     out, work = {}, OUT / f"tmp-speed{dev}"
+    preset = ("--tools", FAST_TOOLS[dev], "--cache", work / "device.cache")
     work.mkdir(parents=True, exist_ok=True)
     sizes = ((1080, 8000, 180),) if dev == 0 else ((720, 5000, 121), (1080, 8000, 61))
     for h, kbps, frames in sizes:
@@ -296,19 +389,56 @@ def speed(dev):
             for mode, extra in (("two_in_flight", ()), ("low_latency", ("--low-latency",))):
                 runs = []
                 for _ in range(5):
-                    r = encode(yuv, work / "s.obu", w, h, frames, dev, "--kbps", kbps, *extra)
+                    r = encode(yuv, work / "s.obu", w, h, frames, dev, "--kbps", kbps, *preset, *extra)
                     runs.append([float(x) for x in re.search(r"([\d.]+) fps.*p50 ([\d.]+) p99 ([\d.]+)", r.stderr).groups()])
                 fps, p50, p99 = (statistics.median(x[i] for x in runs) for i in range(3))
-                row = {"fps": fps, "fps_runs": [x[0] for x in runs], "p50_ms": p50, "p99_ms": p99, "frames": frames, "kbps": kbps}
+                row = {"tools": FAST_TOOLS[dev], "fps": fps, "fps_runs": [x[0] for x in runs], "p50_ms": p50, "p99_ms": p99, "frames": frames, "kbps": kbps}
                 if mode == "two_in_flight":
-                    r = encode(yuv, work / "s.obu", w, h, frames, dev, "--kbps", kbps, "--profile")
+                    if dev == 0 or h == 720:
+                        row["decoded"] = score(work / "s.obu", yuv, work, frames, w, h)
+                        default = []
+                        for _ in range(3):
+                            r = encode(yuv, work / "quality.obu", w, h, frames, dev, "--kbps", kbps,
+                                       "--cache", work / "quality.cache")
+                            default.append(float(re.search(r"([\d.]+) fps", r.stderr).group(1)))
+                        row["quality_fps_runs"] = default
+                        row["quality_fps"] = statistics.median(default)
+                        row["quality_decoded"] = score(work / "quality.obu", yuv, work, frames, w, h)
+                        r = encode(yuv, work / "quality.obu", w, h, frames, dev, "--kbps", kbps,
+                                   "--cache", work / "quality.cache", "--profile")
+                        row["quality_stages_ms"] = {k: float(v) for k, v in re.findall(
+                            r"^  (\w+) +([\d.]+) ms$", r.stderr, re.M)}
+                        expect(sha(work / "quality.obu") == row["quality_decoded"]["obu"], "quality profile bytes")
+                    r = encode(yuv, work / "s.obu", w, h, frames, dev, "--kbps", kbps, *preset, "--profile")
                     row["stages_ms"] = {k: float(v) for k, v in re.findall(r"^  (\w+) +([\d.]+) ms$", r.stderr, re.M)}
-                    # Key frames alone, since one of them hides among 120 frames.
-                    r = encode(yuv, work / "s.obu", w, h, 1, dev, "--kbps", kbps, "--profile")
+                    if "decoded" in row:
+                        expect(sha(work / "s.obu") == row["decoded"]["obu"], "speed profile bytes")
+                    # Isolate the very first key from the sequence average.
+                    r = encode(yuv, work / "s.obu", w, h, 1, dev, "--kbps", kbps, *preset, "--profile")
                     row["key_stages_ms"] = {k: float(v) for k, v in re.findall(r"^  (\w+) +([\d.]+) ms$", r.stderr, re.M)}
                 out[f"{GPU[dev]}_{h}p_{clip}_{mode}"] = row
                 print(f"  {GPU[dev]} {h}p {clip} {mode}: {fps:.1f} fps {row['fps_runs']} p50 {p50} p99 {p99} ms", flush=True)
     shutil.rmtree(work)
+    return out
+
+
+def tile_speed():
+    """Keep full motion search on the RTX, changing the tile grid and optional coding tools."""
+    out = {}
+    with tempfile.TemporaryDirectory(dir=OUT) as folder:
+        work = pathlib.Path(folder)
+        for mask in (191, 183, 135):
+            for clip in CLIPS:
+                yuv = hd_clip(work, clip, 1080)
+                runs = []
+                for _ in range(3):
+                    r = encode(yuv, work / "s.obu", 1920, 1080, 180, 0, "--kbps", 8000, "--tools", mask,
+                               "--tiles", "16x8", "--cache", work / "device.cache")
+                    runs.append(float(re.search(r"([\d.]+) fps", r.stderr).group(1)))
+                row = score(work / "s.obu", yuv, work, 180)
+                row.update(fps_runs=runs, fps=statistics.median(runs))
+                out[f"{mask}_{clip}"] = row
+                print(f"  RTX 16x8 {mask} {clip}: {row}", flush=True)
     return out
 
 
@@ -318,7 +448,10 @@ def read_unit(stream):
     while True:
         head = b""
         while not head or head[-1] >= 128:
-            head += stream.read(1)
+            byte = stream.read(1)
+            if not byte:
+                raise EOFError("encoder closed pipe before OBU header")
+            head += byte
         size, _ = leb128(head, 0)
         body = stream.read(size)
         total += len(head) + size
@@ -326,12 +459,20 @@ def read_unit(stream):
             return total
 
 
-def pipe():
+def pipe(extended=False):
     """Raw frames sent at a fixed rate through OS pipes; latency from the scheduled send to the complete unit.
 
-    The small GPU cannot keep 60 Hz at 720p, where the queue grows without bound, so it also runs at 30 Hz."""
-    out, work = {}, OUT / "tmp-pipe"
-    for dev, h, kbps, hz in ((0, 1080, 8000, 60), (1, 720, 5000, 60), (1, 720, 5000, 30)):
+    Test 720p at both 60 Hz and 30 Hz on the integrated GPU."""
+    out, work = {}, OUT / ("tmp-pipe-variants" if extended else "tmp-pipe")
+    work.mkdir(parents=True, exist_ok=True)
+    cases = [(0, 1080, 8000, 60, FAST_TOOLS[0], None, 100),
+             (1, 720, 5000, 60, FAST_TOOLS[1], None, 100),
+             (1, 720, 5000, 30, FAST_TOOLS[1], None, 100)]
+    if extended:
+        cases = [(1, 720, 5000, 30, mask, grid, pct) for mask, grid, pct in (
+            (197, "16x8", 100), (196, "16x8", 100), (196, "8x8", 100), (197, "16x8", 50))]
+    for dev, h, kbps, hz, mask, grid, pct in cases:
+        extra = ["--tiles", grid, "--key-budget-pct", str(pct)] if grid else []
         frames = 600 if hz == 60 else 360
         for clip in CLIPS:
             yuv, w = hd_clip(work, clip, h), h * 16 // 9
@@ -339,6 +480,7 @@ def pipe():
             with yuv.open("rb") as f:
                 pictures = memoryview(f.read(size * 120))
             proc = subprocess.Popen([str(ENCODER), "-", "-", str(w), str(h), str(frames), "--gpu", str(dev), "--kbps", str(kbps), "--fps", str(hz),
+                                     "--tools", str(mask), *extra, "--cache", str(work / f"{dev}.cache"),
                                      "--low-latency", "--quiet"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=1 << 20)
 
             def receive():
@@ -352,6 +494,8 @@ def pipe():
             proc.stdin.write(pictures[:size])
             proc.stdin.flush()
             while not times:
+                if proc.poll() is not None:
+                    raise RuntimeError("encoder closed before first frame")
                 time.sleep(0.005)
             start = time.perf_counter() + 0.1
             for i in range(1, frames):
@@ -365,10 +509,16 @@ def pipe():
             reader.join()
             proc.stdin.close()
             expect(proc.wait() == 0, f"pipe {GPU[dev]} {clip} finished")
+            expect(len(times) == frames, "all scheduled temporal units received")
             ms = sorted(1000 * (b - a) for a, b in zip(sent, times[1:]))
-            row = {"frames": len(ms), "late": sum(m > 1000 / hz for m in ms), "p50_ms": round(ms[len(ms) // 2], 3),
+            row = {"tools": mask, "frames": len(ms), "late": sum(m > 1000 / hz for m in ms), "p50_ms": round(ms[len(ms) // 2], 3),
                    "p99_ms": round(ms[int(len(ms) * 0.99)], 3), "max_ms": round(ms[-1], 3)}
-            out[f"{GPU[dev]}_{h}p{hz}_{clip}"] = row
+            key = f"{GPU[dev]}_{h}p{hz}_{clip}"
+            if extended:
+                row.update(grid=grid, key_budget_pct=pct,
+                           late_index=[i for i, (a, b) in enumerate(zip(sent, times[1:]), 1) if b - a > 1 / hz][:30])
+                key += f"_{mask}_{grid}_{pct}"
+            out[key] = row
             print(f"  pipe {GPU[dev]} {h}p {hz} Hz {clip}: {row}", flush=True)
     shutil.rmtree(work, ignore_errors=True)
     return out
@@ -394,13 +544,17 @@ def standalone():
 
 
 SECTIONS = {"standalone": standalone, "edges": edges, "tools": tools, "quality": quality, "generated": generated,
-            "speed0": lambda: speed(0), "speed1": lambda: speed(1), "pipe": pipe}
+            "ablation": ablation, "blind": blind, "speed0": lambda: speed(0), "speed1": lambda: speed(1),
+            "rtx_1080p_16x8": tile_speed, "pipe": pipe, "pipe_variants": lambda: pipe(True)}
 
 
 def main():
+    global BASELINE
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--baseline", type=pathlib.Path, default=BASELINE, help="directory of AV2-1 binaries")
     parser.add_argument("sections", nargs="*", help=", ".join([*SECTIONS, "merge"]))
     args = parser.parse_args()
+    BASELINE = args.baseline.resolve()
     os.chdir(ROOT)
     OUT.mkdir(parents=True, exist_ok=True)
     for name in args.sections or [*SECTIONS, "merge"]:
@@ -411,8 +565,14 @@ def main():
         parts = {n: json.loads((OUT / f"part-{n}.json").read_text(encoding="utf-8")) for n in SECTIONS}
         old = json.loads(PHASE11.read_text(encoding="utf-8"))
         speeds = {**parts.pop("speed0"), **parts.pop("speed1")}
+        stages = parts["ablation"]
+        stages["191"] = {**parts["quality"]["points"], **parts["generated"]["points"]}
+        changes = {f"{a}_to_{b}": compare(stages[b], {c: {a: r} for c, r in stages[a].items()})[f"vs_{a}"]
+                   for a, b in (("135", "143"), ("143", "159"), ("159", "191"))}
+        del stages["191"]
+        parts["ablation"] = {"points": stages, "bd": changes}
         save(OUT / "comparison.json", {
-            "encoder": "Solo GPU AV2 Phase AV2-1", **parts, "speed": speeds,
+            "encoder": "Solo GPU AV2 Phase AV2-2", "quality_tools": 191, **parts, "speed": speeds,
             "av1_phase11": {"flags": old["flags"], "quality": old["quality"], "speed": {
                 k: {m: v[m] for m in ("fps", "p50_ms", "p99_ms")} for k, v in old["speed"].items() if k.endswith("_p11")},
                 "pipe": {k: v for k, v in old["pipe"].items() if k.endswith("_p11")}}})

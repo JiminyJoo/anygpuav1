@@ -10,7 +10,7 @@ void addCandidate(ivec2 v){
     }
     cand[candCount++]=v;
 }
-void addSpatial(uvec2 c){if(candCount<6u && (a[BLK+cellIndex(c)]&BLK_INTER)!=0u)addCandidate(unpackMv(a[MV+cellIndex(c)]));}
+void addSpatial(uvec2 c){if(candCount<6u && (a[BLK+cellIndex(c)]&(BLK_INTER|BLK_GOLD))==BLK_INTER)addCandidate(unpackMv(a[MV+cellIndex(c)]));}
 void buildCandidates(uvec2 c,uint n,uvec4 tile){
     bool left=c.x>tile.x,top=c.y>tile.y,edge=(c.y&7u)==0u;
     uint r=c.x+n-1u,b=c.y+n-1u;
@@ -57,6 +57,9 @@ void predictMotion(){
     uint id=gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*GX;
     uvec2 c=uvec2(id%STRIDE,id/STRIDE);
     if(c.x>=CW || c.y>=CH || blockOrigin(c)!=c || !isInter())return;
+    // Only colocated, zero-motion GLOBAL blocks use the second reference.
+    // Their projected candidates for LAST are zero, already supplied by GMV.
+    if((blockAt(c)&(BLK_GOLD|BLK_INTER))!=BLK_INTER){a[PRED+id]=P_GLOBAL;return;}
     candCount=0u;candSteps=0u;
     uint n=1u<<blkSize(a[BLK+cellIndex(c)]);
     buildCandidates(c,n,tileAt(c));

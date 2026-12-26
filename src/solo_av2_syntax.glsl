@@ -106,30 +106,36 @@ void putMotionDifference(ivec2 d){                 // quarter pel, (x,y)
     if(d.y!=0)putBits(1u,d.y<0?1u:0u);
     if(d.x!=0)putBits(1u,d.x<0?1u:0u);
 }
-uint neighbourContext(uvec2 c,uint n,uvec4 tile){
-    // Number of skipped blocks among the first two available neighbours.
+// The first two cross-superblock neighbours. Along a tile boundary
+// both positions can be on one edge, even in the same block.
+uvec2 neighbours(uvec2 c,uint n,uvec4 tile){
     bool l=c.x>tile.x,t=c.y>tile.y;
-    uint x=0u,y=0u;
-    if(l && t){x=blockAt(uvec2(c.x-1u,c.y+n-1u));y=blockAt(uvec2(c.x+n-1u,c.y-1u));}
-    else if(l){x=blockAt(uvec2(c.x-1u,c.y+n-1u));y=blockAt(uvec2(c.x-1u,c.y));}
-    else if(t){x=blockAt(uvec2(c.x+n-1u,c.y-1u));y=blockAt(uvec2(c.x,c.y-1u));}
-    return ((x&BLK_SKIP)!=0u?1u:0u)+((y&BLK_SKIP)!=0u?1u:0u);
+    uint x=l?blockAt(uvec2(c.x-1u,c.y+n-1u)):t?blockAt(uvec2(c.x+n-1u,c.y-1u)):0u;
+    uint y=l && t?blockAt(uvec2(c.x+n-1u,c.y-1u)):l?blockAt(c-uvec2(1,0)):t?blockAt(c-uvec2(0,1)):0u;
+    return uvec2(x,y);
 }
-uint predWord(uvec2 c){return a[PRED+cellIndex(blockOrigin(c))];}
+int refVote(uint b){return (b&BLK_INTER)==0u?0:(b&BLK_GOLD)!=0u?-1:1;}
+uint matchMode(uvec2 c,uint ref){
+    if((blockAt(c)&(BLK_INTER|BLK_GOLD))!=ref)return 0u;
+    return (a[PRED+cellIndex(blockOrigin(c))]&3u)==P_NEW?3u:1u;
+}
 void putInterModes(uvec2 c,uint b,uvec4 tile){
-    uint n=1u<<blkSize(b);
-    putBool(C_INTRA,1u);
-    putBool(C_SKIP_TXFM+2u*neighbourContext(c,n,tile),(b&BLK_SKIP)!=0u?1u:0u);
-    uint ctx=0u,fresh=0u;
-    if(c.y>tile.y){
-        ctx++;
-        if((predWord(c-uvec2(0u,1u))&3u)==P_NEW || (predWord(uvec2(c.x+n-1u,c.y-1u))&3u)==P_NEW)fresh=2u;
+    uint n=1u<<blkSize(b),ref=b&(BLK_INTER|BLK_GOLD);
+    uvec2 nb=neighbours(c,n,tile);
+    uint intra=uint((nb.x&BLK_INTER)==0u)+uint((nb.y&BLK_INTER)==0u);
+    if(c==tile.xy)intra=0u;
+    putBool(C_INTRA+2u*(intra==2u?3u:intra),uint(ref!=0u));
+    if(ref==0u){putIntraModes(c,b,tile);return;}
+    uint skip=uint((nb.x&BLK_SKIP)!=0u)+uint((nb.y&BLK_SKIP)!=0u);
+    putBool(C_SKIP_TXFM+2u*skip,uint((b&BLK_SKIP)!=0u));
+    if(twoRefs()){
+        uint vote=uint(clamp(1+refVote(nb.x)+refVote(nb.y),0,2));
+        putBool(C_SINGLE_REF+2u*vote,uint((b&BLK_GOLD)==0u));
     }
-    if(c.x>tile.x){
-        ctx++;
-        if((predWord(c-uvec2(1u,0u))&3u)==P_NEW || (predWord(uvec2(c.x-1u,c.y+n-1u))&3u)==P_NEW)fresh=2u;
-    }
-    ctx+=fresh;
+    uint top=0u,left=0u;
+    if(c.y>tile.y)top=matchMode(c-uvec2(0,1),ref)|matchMode(uvec2(c.x+n-1u,c.y-1u),ref);
+    if(c.x>tile.x)left=matchMode(c-uvec2(1,0),ref)|matchMode(uvec2(c.x-1u,c.y+n-1u),ref);
+    uint ctx=(top&1u)+(left&1u)+((top|left)&2u);
     uint pr=a[PRED+cellIndex(c)],mode=pr&3u,drl=(pr>>2)&7u;
     putSymbol(C_INTER_MODE+4u*ctx,2u,mode);
     if(mode==P_GLOBAL)return;
@@ -154,7 +160,7 @@ void codeModes(){
         if(blockOrigin(c)==c){
             uvec4 tile=tileAt(c);
             putPartition(c,blkSize(b),tile);
-            if((b&BLK_INTER)!=0u)putInterModes(c,b,tile);else putIntraModes(c,b,tile);
+            if(isInter())putInterModes(c,b,tile);else putIntraModes(c,b,tile);
         }
     }
     a[COUNTS+cid*4u]=tokenCount;

@@ -81,7 +81,7 @@ uint pyrWord(uint base,uint level,ivec2 at){
 const uint ME_REF=STAGE==S_COARSE?440u:STAGE==S_INTEGER?132u:1u;    // packed pixels
 const uint ME_SRC=STAGE==S_MIDDLE?64u:STAGE==S_COARSE?16u:STAGE==S_INTEGER?64u:1u;
 shared uint mRef[ME_REF],mSrc[ME_SRC];
-shared uint mBest,mCost[STAGE==S_INTEGER?200u:STAGE==S_MIDDLE?25u:STAGE==S_PARTITION?64u:1u];
+shared uint mBest,mCost[STAGE==S_INTEGER?224u:STAGE==S_MIDDLE?25u:STAGE==S_PARTITION?64u:1u];
 shared uint mVec[STAGE==S_PARTITION?64u:4u];
 
 // +-128 pixels around zero at 1/8 resolution, one vector per 32x32.
@@ -95,8 +95,9 @@ void coarseSearch(){
     if(lane==0u)mBest=0xffffffffu;
     barrier();
     uint best=0xffffffffu;
-    for(uint c=lane;c<1089u;c+=GX){
-        ivec2 d=ivec2(c%33u,c/33u);
+    uint side=FAST?17u:33u;
+    for(uint c=lane;c<side*side;c+=GX){
+        ivec2 d=ivec2(c%side,c/side)*(FAST?2:1);
         uint sum=0u;
         uint s=8u*(uint(d.x)&3u);
         for(uint k=0u;k<8u;k++){
@@ -111,7 +112,7 @@ void coarseSearch(){
     atomicMin(mBest,best);
     barrier();
     if(lane==0u){
-        ivec2 v=ivec2((mBest&2047u)%33u,(mBest&2047u)/33u)-16;
+        ivec2 v=ivec2((mBest&2047u)%side,(mBest&2047u)/side)*(FAST?2:1)-16;
         a[ME_COARSE+gl_WorkGroupID.y*QW+gl_WorkGroupID.x]=packMv(v);
     }
 }
@@ -196,11 +197,28 @@ uvec4 fetchWords(uint pl,ivec2 at){
 // the best vector and cost of the 16x16 block and of its four 8x8 blocks.
 void integerSearch(){
     uint lane=gl_LocalInvocationID.x;
+    // Opposite checkerboard colours never read one another within a dispatch.
+    bool propagate=(TOOLS&128u)!=0u;
     uvec2 unit=gl_WorkGroupID.xy;
+    if(propagate)unit.x=unit.x*2u+((unit.y^p.wave)&1u);
     if(unit.x*2u>=CW || unit.y*2u>=CH || !isInter())return;
     uint at=ME_MIDDLE+unit.y*UW+unit.x;
     ivec2 centre=unpackMv(a[at]),base=ivec2(unit)*16;
     ivec2 left=unit.x>0u?unpackMv(a[at-1u]):ivec2(0),above=unit.y>0u?unpackMv(a[at-UW]):ivec2(0);
+    uint square=(propagate && p.wave==1u?5u:7u)-(FAST?2u:0u);
+    uint grid=square*square,count=grid+(propagate?(p.wave==1u?6u:2u):1u);
+    ivec2 extra[6];extra[0]=ivec2(0);
+    if(propagate){
+        extra[1]=(unpackMv(a[MV+cellIndex(unit*2u)])+4)>>3;
+        if(p.wave==1u){
+            uint full=ME_FULL+(unit.y*UW+unit.x)*FULL_WORDS;
+            extra[2]=unit.x>0u?unpackMv(a[full-FULL_WORDS]):centre;
+            extra[3]=unit.x*2u+2u<CW?unpackMv(a[full+FULL_WORDS]):centre;
+            extra[4]=unit.y>0u?unpackMv(a[full-UW*FULL_WORDS]):centre;
+            extra[5]=unit.y*2u+2u<CH?unpackMv(a[full+UW*FULL_WORDS]):centre;
+            left=extra[2];above=extra[4];
+        }
+    }
     for(uint r=lane;r<22u;r+=GX){                  // six words a row: 22 pixels and two spare
         ivec2 p=base+centre-3+ivec2(0,r);
         uvec4 v=fetchWords(0u,p),w=fetchWords(0u,p+ivec2(16,0));
@@ -208,15 +226,15 @@ void integerSearch(){
         mRef[r*6u+4u]=w.x;mRef[r*6u+5u]=w.y;
     }
     for(uint i=lane;i<64u;i+=GX)mSrc[i]=a[pixelWord(F_SRC,0u,uint(base.x)+(i&3u)*4u,uint(base.y)+(i>>2))];
-    for(uint i=lane;i<200u;i+=GX)mCost[i]=0u;
+    for(uint i=lane;i<count*4u;i+=GX)mCost[i]=0u;
     barrier();
-    for(uint t=lane;t<800u;t+=GX){                 // one row of one candidate
-        uint c=t>>4,y=t&15u,s=8u*((c%7u)&3u),o=(c/7u+y)*6u+((c%7u)>>2);
+    for(uint t=lane;t<count*16u;t+=GX){                 // one row of one candidate
+        uint c=t>>4,y=t&15u,x=c%square+3u-square/2u,s=8u*(x&3u),o=(c/square+3u-square/2u+y)*6u+(x>>2);
         uvec4 v;
-        if(c<49u){
+        if(c<grid){
             v=uvec4(mRef[o],mRef[o+1u],mRef[o+2u],mRef[o+3u]);
             if(s!=0u)v=(v>>s)|(uvec4(v.yzw,mRef[o+4u])<<(32u-s));
-        }else v=fetchWords(0u,base+ivec2(0,y));
+        }else v=fetchWords(0u,base+ivec2(0,y)+extra[c-grid]);
         o=c*4u+(y>>3)*2u;
         atomicAdd(mCost[o],sadWord(mSrc[y*4u],v.x)+sadWord(mSrc[y*4u+1u],v.y));
         atomicAdd(mCost[o+1u],sadWord(mSrc[y*4u+2u],v.z)+sadWord(mSrc[y*4u+3u],v.w));
@@ -224,8 +242,8 @@ void integerSearch(){
     barrier();
     if(lane<5u){
         uint best=0xffffffffu,lambda=lambdaSAD(int(a[CTRL+C_DQ]));ivec2 pick=ivec2(0);
-        for(uint c=0u;c<50u;c++){
-            ivec2 v=c==49u?ivec2(0):centre+ivec2(c%7u,c/7u)-3;
+        for(uint c=0u;c<count;c++){
+            ivec2 v=c>=grid?extra[c-grid]:centre+ivec2(c%square,c/square)-int(square/2u);
             uint rate=min(min(mvBits((v-left)*4),mvBits((v-above)*4)),mvBits(v*4));
             uint sum=lane<4u?mCost[c*4u+lane]:mCost[c*4u]+mCost[c*4u+1u]+mCost[c*4u+2u]+mCost[c*4u+3u];
             uint cost=sum*256u+lambda*rate;
@@ -257,7 +275,7 @@ void choosePartition(){
     }
     if(lane>=8u && lane<12u)mCost[lane]=0u;
     barrier();
-    bool fits=cell.x+4u<=CW && cell.y+4u<=CH;
+    bool fits=!FAST && cell.x+4u<=CW && cell.y+4u<=CH;
     if(fits)for(uint t=lane;t<128u*2u;t+=GX){
         uint k=t/64u,row=(t&63u)>>1,sum=0u,x0=(t&1u)*16u;
         ivec2 v=unpackMv(mVec[k]);
@@ -315,7 +333,7 @@ bool cellInside(uvec2 cc){return cc.x<CW && cc.y<CH;}
 // diagonals, which reuse the horizontally filtered columns.
 void refineStep(uvec2 cell,int step_,uint lambda){
     uint lane=gl_LocalInvocationID.x;
-    for(uint pass=0u;pass<2u;pass++){
+    for(uint pass=0u;pass<(FAST?1u:2u);pass++){
         for(uint i=lane;i<64u;i+=GX)sCost[i]=0u;
         if(pass==0u)for(uint t=lane;t<672u;t+=GX){
             uint c=t/42u,ph=(t/14u)%3u,row=t%14u;
@@ -395,7 +413,7 @@ void subpelSearch(){
     }
     barrier();
     uint lambda=lambdaSAD(int(a[CTRL+C_DQ])),quiet=lambda>>4;
-    for(int step_=4;step_>=2;step_>>=1){
+    for(int step_=4;step_>=(FAST?4:2);step_>>=1){
         // Blocks that already match closely keep their vector.
         if(lane<16u){
             if(step_==4)sBest[lane]*=256u;
@@ -415,7 +433,7 @@ void subpelSearch(){
         }
     }
     barrier();
-    bool join=cell.x+4u<=CW && cell.y+4u<=CH && sSize[0]==1u && sSize[2]==1u && sSize[8]==1u && sSize[10]==1u &&
+    bool join=!FAST && cell.x+4u<=CW && cell.y+4u<=CH && sSize[0]==1u && sSize[2]==1u && sSize[8]==1u && sSize[10]==1u &&
         sMv[0]==sMv[2] && sMv[0]==sMv[8] && sMv[0]==sMv[10];
     if(lane<16u){
         uvec2 c=cell+uvec2(lane&3u,lane>>2);

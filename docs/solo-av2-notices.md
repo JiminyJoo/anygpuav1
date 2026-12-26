@@ -4,7 +4,7 @@
 
 | 由来 | 使い方 | ライセンス |
 |---|---|---|
-| dav2d（VideoLAN） | `tools/solo_av2_tables.py` が既定 CDF、量子化表、補間フィルタ、スムーズ予測の重み、デブロック閾値、CDEF の方向、DCT の係数とシフトを抽出し、`tools/solo_av2_tables.json` と `tools/solo_av2_butterflies.glsl` に保存する。ビットストリームの構文、文脈の導出、インループフィルタの式も dav2d の復号処理に従ってシェーダへ書き直した | BSD 2-Clause |
+| dav2d（VideoLAN） | `tools/solo_av2_tables.py` が既定 CDF（AV2-2 で 2 参照選択用の `single_ref` 3 文脈を追加）、量子化表、補間フィルタ、スムーズ予測の重み、デブロック閾値、CDEF の方向、DCT の係数とシフトを抽出し、`tools/solo_av2_tables.json` と `tools/solo_av2_butterflies.glsl` に保存する。ビットストリームの構文、文脈の導出、インループフィルタの式も dav2d の復号処理に従ってシェーダへ書き直した | BSD 2-Clause |
 | SVT-AV2（Alliance for Open Media） | 仕様解釈を確かめるための参考実装。コードも表も取り込んでいない | BSD 3-Clause Clear + AOM Patent License 1.0 |
 
 `ironav2` のコード、IR、表は使っていない。検証では dav2d の実行ファイルを外部プログラムとして呼び出すだけで、配布物には含めない。

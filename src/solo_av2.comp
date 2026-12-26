@@ -10,6 +10,7 @@ layout(constant_id=2) const uint H=64;
 layout(constant_id=3) const uint TILE_COLS=1;
 layout(constant_id=4) const uint TILE_ROWS=1;
 layout(constant_id=6) const uint TOOLS=7;       // 1 deblocking, 2 CDEF, 4 scene cuts
+layout(constant_id=7) const bool SCALAR=false;
 layout(local_size_x_id=5,local_size_y=1,local_size_z=1) in;
 #define GX gl_WorkGroupSize.x                  // invocations per workgroup
 
@@ -29,8 +30,10 @@ layout(push_constant) uniform Push{
 
 const uint S_BEGIN=0,S_INGEST=1,S_PYRAMID=2,S_COARSE=3,S_MIDDLE=4,S_INTEGER=5,S_PARTITION=6,S_SUBPEL=7,
     S_INTER=8,S_SKIPMERGE=9,S_INTRA=10,S_DEBLOCK=11,S_CDEF=12,S_MVPRED=13,S_MODES=14,S_COEFS=15,
-    S_RANGE=16,S_HEADER=17,S_PACK=18,S_RATE=19;
+    S_RANGE=16,S_HEADER=17,S_PACK=18,S_RATE=19,S_COMPACT=20;
 
+const bool FAST=(TOOLS&64u)!=0u;
+const bool INTRA_P=(TOOLS&8u)!=0u,GOLDEN=(TOOLS&16u)!=0u,RDOQ=(TOOLS&32u)!=0u;
 const bool USE_DEBLOCK=(TOOLS&1u)!=0u,USE_CDEF=(TOOLS&2u)!=0u;
 
 #include "solo_av2_tables.glsl"
@@ -64,6 +67,7 @@ void main(){
     else if(STAGE==S_MVPRED)predictMotion();
     else if(STAGE==S_MODES)codeModes();
     else if(STAGE==S_COEFS)codeCoefficients();
+    else if(STAGE==S_COMPACT)compactTokens();
     else if(STAGE==S_RANGE)rangeCode();
     else if(STAGE==S_HEADER)writeHeaders();
     else if(STAGE==S_PACK)packBytes();

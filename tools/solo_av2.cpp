@@ -34,13 +34,13 @@ constexpr uint32_t IN_TILES = 16256, IN_PICTURE = 16384, H_STREAM = 64;
 
 enum Stage : uint32_t {
     BEGIN, INGEST, PYRAMID, COARSE, MIDDLE, INTEGER, PARTITION, SUBPEL, INTER, SKIPMERGE, INTRA,
-    DEBLOCK, CDEF, MVPRED, MODES, COEFS, RANGE, HEADER, PACK, RATE, STAGES
+    DEBLOCK, CDEF, MVPRED, MODES, COEFS, RANGE, HEADER, PACK, RATE, COMPACT, STAGES
 };
 const char* const STAGE_NAMES[STAGES] = {
     "begin", "ingest", "pyramid", "coarse", "middle", "integer", "partition", "subpel", "inter",
-    "skipmerge", "intra", "deblock", "cdef", "mvpred", "modes", "coefs", "range", "header", "pack", "rate"};
+    "skipmerge", "intra", "deblock", "cdef", "mvpred", "modes", "coefs", "range", "header", "pack", "rate", "compact"};
 // Invocations per workgroup.
-const uint32_t STAGE_LANES[STAGES] = {1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 1, 64, 1};
+const uint32_t STAGE_LANES[STAGES] = {1, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 160, 1, 64, 1, 64};
 
 struct Push { uint32_t frame, inter, q, kbps, wave, gop, pos, fps; };
 
@@ -50,10 +50,10 @@ void check(VkResult r, const char* what) {
 }
 
 struct Options {
-    std::string input, output, recon, trace;
-    uint32_t w = 0, h = 0, frames = 0, device = 0, q = 110, kbps = 0, gop = 120, fps = 60, tools = 7;
-    uint32_t tileCols = 0, tileRows = 0;
-    bool validate = false, profile = false, lowLatency = false, quiet = false;
+    std::string input, output, recon, trace, cache;
+    uint32_t w = 0, h = 0, frames = 0, device = 0, q = 110, kbps = 0, gop = 120, fps = 60, tools = 191;
+    uint32_t tileCols = 0, tileRows = 0, keyBudgetPct = 100;
+    bool scalar = false, validate = false, profile = false, lowLatency = false, quiet = false;
 };
 
 struct Buffer {
@@ -169,6 +169,7 @@ private:
     VkInstance instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
+    VkPipelineCache cache = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t family = 0;
@@ -208,10 +209,10 @@ void Encoder::plan() {
     // Tiles are the unit of parallel entropy coding; about 16 superblocks each
     // unless requested otherwise.
     uint32_t wantCols = opt.tileCols, wantRows = opt.tileRows;
-    if (!wantCols) wantCols = sbw >= 16 ? 4 : sbw >= 10 ? 2 : 1;
-    if (!wantRows) wantRows = sbh >= 16 ? 8 : sbh >= 8 ? 4 : sbh >= 4 ? 2 : 1;
+    if (!wantCols) wantCols = opt.tools & 64 ? (sbw >= 24 ? 16 : 8) : sbw >= 16 ? 4 : sbw >= 10 ? 2 : 1;
+    if (!wantRows) wantRows = (opt.tools & 64) || sbh >= 16 ? 8 : sbh >= 8 ? 4 : sbh >= 4 ? 2 : 1;
     const uint32_t maxC = ceilLog2(std::min(sbw, 64u)), maxR = ceilLog2(std::min(sbh, 64u));
-    const uint32_t lc = std::min({ceilLog2(wantCols), maxC, 3u}), lr = std::min({ceilLog2(wantRows), maxR, 3u});
+    const uint32_t lc = std::min({ceilLog2(wantCols), maxC, 4u}), lr = std::min({ceilLog2(wantRows), maxR, 3u});
     cols = uniformTiles(lc, opt.w, &tables[IN_TILES]);
     rows = uniformTiles(lr, opt.h, &tables[IN_TILES + 32]);
     tiles = cols * rows;
@@ -229,11 +230,11 @@ void Encoder::plan() {
     // Mirrors src/solo_av2_layout.glsl.
     const uint64_t c = cells, cdf = tables[1];
     framesAt = 64 + 512 + 4 * 256 + 256;
-    const uint64_t pyramid = framesAt + 5ull * frameWords;
+    const uint64_t pyramid = framesAt + 6ull * frameWords;
     const uint64_t blk = pyramid + 2ull * (lumaWords / 16 + lumaWords / 64);
     const uint64_t me = blk + 5 * c, levels = me + 3 * c, counts = levels + 4ull * frameWords / 2;
     const uint64_t tokens = counts + 4 * c, stream = tokens + (48 + 264 + 72 + 72) * c;
-    arenaWords = stream + 64 * c + 2ull * tiles * cdf + 16;
+    arenaWords = stream + 64 * c + 2ull * tiles * cdf + c / 64 + 456 * c + 16;
 }
 
 Buffer Encoder::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, int kind) {
@@ -305,6 +306,8 @@ void Encoder::createDevice() {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(physical, &props);
     if (props.apiVersion < VK_API_VERSION_1_1) fail("the GPU does not support Vulkan 1.1");
+    if (props.limits.maxComputeWorkGroupInvocations < STAGE_LANES[RANGE] ||
+        props.limits.maxComputeWorkGroupSize[0] < STAGE_LANES[RANGE]) fail("range coding needs 160 lanes per workgroup");
     if (props.limits.maxComputeSharedMemorySize < 32768) fail("the GPU has less than 32 KiB of shared memory");
     deviceName = props.deviceName;
     stampPeriod = props.limits.timestampPeriod;
@@ -339,25 +342,44 @@ void Encoder::createPipelines() {
     std::memcpy(words.data(), code.data(), words.size() * 4);
     VkShaderModuleCreateInfo sm{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, words.size() * 4, words.data()};
     check(vkCreateShaderModule(device, &sm, nullptr, &module), "vkCreateShaderModule");
-    VkSpecializationMapEntry entries[7];
-    for (uint32_t i = 0; i < 7; i++) entries[i] = {i, i * 4, 4};
-    uint32_t values[STAGES][7];
+    VkSpecializationMapEntry entries[8];
+    for (uint32_t i = 0; i < 8; i++) entries[i] = {i, i * 4, 4};
+    uint32_t values[STAGES][8];
     VkSpecializationInfo spec[STAGES];
     std::vector<VkComputePipelineCreateInfo> infos;
     for (uint32_t s = 0; s < STAGES; s++) {
-        const uint32_t v[7] = {s, opt.w, opt.h, cols, rows, STAGE_LANES[s], opt.tools};
+        const uint32_t v[8] = {s, opt.w, opt.h, cols, rows, STAGE_LANES[s], opt.tools, s == RANGE && opt.scalar ? 1u : 0u};
         std::memcpy(values[s], v, sizeof v);
-        spec[s] = {7, entries, sizeof v, values[s]};
+        spec[s] = {8, entries, sizeof v, values[s]};
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
             VK_SHADER_STAGE_COMPUTE_BIT, module, "main", &spec[s]};
         infos.push_back({VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0, stage, layout, VK_NULL_HANDLE, -1});
+    }
+    // Optional per-device cache for repeated verification runs. The driver
+    // keys entries by module and specialization (including geometry and mode).
+    if (!opt.cache.empty()) {
+        VkPhysicalDeviceProperties props;
+        vkGetPhysicalDeviceProperties(physical, &props);
+        auto data = readFile(opt.cache);
+        VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, nullptr, 0, 0, nullptr};
+        uint32_t header[4] = {};
+        if (data.size() >= sizeof header + VK_UUID_SIZE) {
+            std::memcpy(header, data.data(), sizeof header);
+            if (header[0] == 32 && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                header[2] == props.vendorID && header[3] == props.deviceID &&
+                !std::memcmp(data.data() + sizeof header, props.pipelineCacheUUID, VK_UUID_SIZE)) {
+                ci.initialDataSize = data.size();
+                ci.pInitialData = data.data();
+            }
+        }
+        check(vkCreatePipelineCache(device, &ci, nullptr, &cache), "vkCreatePipelineCache");
     }
     // Drivers compile one pipeline per core; the calls are independent.
     std::atomic<uint32_t> next{0};
     std::atomic<int> result{VK_SUCCESS};
     const auto work = [&] {
         for (uint32_t i; (i = next++) < STAGES;) {
-            const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &infos[i], nullptr, &pipelines[i]);
+            const VkResult r = vkCreateComputePipelines(device, cache, 1, &infos[i], nullptr, &pipelines[i]);
             if (r != VK_SUCCESS) result = r;
         }
     };
@@ -367,6 +389,14 @@ void Encoder::createPipelines() {
     work();
     for (std::thread& t : workers) t.join();
     check(VkResult(result.load()), "vkCreateComputePipelines");
+    if (cache) {
+        size_t n = 0;
+        check(vkGetPipelineCacheData(device, cache, &n, nullptr), "vkGetPipelineCacheData");
+        std::vector<char> data(n);
+        check(vkGetPipelineCacheData(device, cache, &n, data.data()), "vkGetPipelineCacheData");
+        std::ofstream f(opt.cache, std::ios::binary);
+        if (!f.write(data.data(), static_cast<std::streamsize>(n))) fail("cannot write pipeline cache");
+    }
 }
 
 void Encoder::open() {
@@ -412,7 +442,16 @@ void Encoder::open() {
 void Encoder::record(Slot& s, uint32_t frame) {
     const uint32_t pos = frame % opt.gop;
     const bool inter = pos != 0;
-    Push push{frame, inter ? 1u : 0u, opt.q, opt.kbps, 0, opt.gop, pos, opt.fps};
+    // Limit the initial size estimate and burst allowance of scheduled keys.
+    // Redistribute the saved rate across the remaining positions of this GOP.
+    // The GPU still selects Q, detects scene cuts and accounts for actual bytes.
+    uint32_t kbps = opt.kbps;
+    if (opt.keyBudgetPct < 100 && opt.gop > 1 && kbps) {
+        const uint32_t keyRate = std::max(1u, kbps * opt.keyBudgetPct / 100u);
+        const uint32_t saved = kbps - keyRate, count = opt.gop - 1;
+        kbps = !inter ? keyRate : kbps + saved / count + uint32_t(pos <= saved % count);
+    }
+    Push push{frame, inter ? 1u : 0u, opt.q, kbps, 0, opt.gop, pos, opt.fps};
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
     check(vkBeginCommandBuffer(s.cmd, &bi), "vkBeginCommandBuffer");
     s.stampStage.clear();
@@ -446,10 +485,10 @@ void Encoder::record(Slot& s, uint32_t frame) {
         if (sync) barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, CS, RW);
     };
     // Spreads a linear range of invocations over two dimensions if needed.
-    const auto runLinear = [&](uint32_t stage, uint64_t items, uint32_t wave = 0) {
+    const auto runLinear = [&](uint32_t stage, uint64_t items, uint32_t wave = 0, bool sync = true) {
         const uint64_t groups = (items + STAGE_LANES[stage] - 1) / STAGE_LANES[stage];
         const uint32_t y = static_cast<uint32_t>((groups + 32767) / 32768);
-        run(stage, static_cast<uint32_t>((groups + y - 1) / y), y, wave);
+        run(stage, static_cast<uint32_t>((groups + y - 1) / y), y, wave, sync);
     };
     const uint32_t x32 = pw / 32, y32 = ph / 32, x16 = pw / 16, y16 = ph / 16;
     run(BEGIN, 1);
@@ -465,7 +504,11 @@ void Encoder::record(Slot& s, uint32_t frame) {
     }
     run(RATE, 1, 1, 0); stamp(RATE);
     if (inter) {
-        run(INTEGER, x16, y16); stamp(INTEGER);
+        if (opt.tools & 128) {
+            run(INTEGER, x16 / 2, y16, 0);
+            run(INTEGER, x16 / 2, y16, 1);
+        } else run(INTEGER, x16, y16);
+        stamp(INTEGER);
         run(PARTITION, x32, y32); stamp(PARTITION);
         run(SUBPEL, x32, y32); stamp(SUBPEL);
         run(INTER, x32, y32); stamp(INTER);
@@ -473,23 +516,34 @@ void Encoder::record(Slot& s, uint32_t frame) {
     }
     // A P frame may turn into a key frame at a scene cut; its passes return at
     // once in whichever half does not apply.
-    if (!inter || (opt.tools & 4)) {
+    if (!inter || (opt.tools & 12)) {
         for (uint32_t w = 0; w < waves; w++) run(INTRA, std::min(unitsHigh, w / 2 + 1), tiles, w);
         stamp(INTRA);
     }
+    // After reconstruction, syntax and filters have disjoint outputs.
+    // Keep timestamps serial for attribution, otherwise share barriers.
     if (opt.tools & 1) {
-        runLinear(DEBLOCK, uint64_t(frameWords) / 4, 0);
-        runLinear(DEBLOCK, uint64_t(frameWords) / 4, 1);
+        runLinear(DEBLOCK, uint64_t(frameWords) / 4, 0, opt.profile || !inter);
         stamp(DEBLOCK);
     }
-    if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64); stamp(CDEF); }
     if (inter) { runLinear(MVPRED, cells); stamp(MVPRED); }
-    runLinear(MODES, cells);
+    if (opt.tools & 1) {
+        runLinear(DEBLOCK, uint64_t(frameWords) / 4, 1, opt.profile);
+        stamp(DEBLOCK);
+    }
+    runLinear(MODES, cells, 0, opt.profile);
     stamp(MODES);
     runLinear(COEFS, uint64_t(cells) * 3);
     stamp(COEFS);
+    run(COMPACT, pw / 64, ph / 64); stamp(COMPACT);
+    if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64, 0, opt.profile); stamp(CDEF); }
     run(RANGE, tiles);
     stamp(RANGE);
+    if (opt.tools & 16) {
+        // Copy the filtered anchor on the GPU, including unplanned scene cuts.
+        runLinear(INGEST, frameWords, 1);
+        stamp(INGEST);
+    }
     run(HEADER, 1);
     barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
     stamp(HEADER);
@@ -562,6 +616,7 @@ void Encoder::destroy() {
         }
         destroyBuffer(arena);
         for (VkPipeline p : pipelines) if (p) vkDestroyPipeline(device, p, nullptr);
+        if (cache) vkDestroyPipelineCache(device, cache, nullptr);
         if (module) vkDestroyShaderModule(device, module, nullptr);
         if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
         if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -590,7 +645,7 @@ uint32_t number(const char* text, const char* what, uint32_t lo, uint32_t hi) {
 void parseTiles(const std::string& text, Options& o) {
     const size_t x = text.find('x');
     if (x == std::string::npos) fail("tiles are given as COLSxROWS");
-    o.tileCols = number(text.substr(0, x).c_str(), "tile columns", 1, 8);
+    o.tileCols = number(text.substr(0, x).c_str(), "tile columns", 1, 16);
     o.tileRows = number(text.substr(x + 1).c_str(), "tile rows", 1, 8);
 }
 
@@ -603,13 +658,17 @@ int usage() {
         "  --gpu N            Vulkan device index (0)\n"
         "  --q N              fixed quantizer index, 1 to 255 (110)\n"
         "  --kbps N           target bit rate instead of a fixed quantizer (SOLO_AV2_KBPS)\n"
+        "  --key-budget-pct N scheduled key rate budget in percent (1..100, default 100)\n"
         "  --fps N            frame rate for rate control (60)\n"
         "  --gop N            longest distance between key frames (120)\n"
-        "  --tiles CxR        tile columns and rows, powers of two up to 8 (SOLO_AV2_TILES)\n"
-        "  --tools N          1 deblocking + 2 CDEF + 4 key frames at scene cuts (7)\n"
+        "  --tiles CxR        tile columns and rows, powers of two up to 16x8 (SOLO_AV2_TILES)\n"
+        "  --tools N          1 deblock, 2 CDEF, 4 scene cut, 8 intra-in-P, 16 anchor,\n"
+        "                     32 RDOQ, 64 fast search, 128 MV propagation (191)\n"
         "  --recon FILE       also write the encoder's reconstruction as I420\n"
         "  --trace FILE       per-frame CSV: frame, type, q, bytes, milliseconds\n"
         "  --low-latency      finish every frame before reading the next\n"
+        "  --cache FILE       reuse a local Vulkan pipeline cache between runs\n"
+        "  --scalar-range     single-lane reference MSAC\n"
         "  --profile          GPU time per stage\n"
         "  --validate         enable the Khronos validation layer\n"
         "  --quiet            no summary\n", stderr);
@@ -625,6 +684,7 @@ Options parse(int argc, char** argv) {
         const std::string a = argv[i];
         if (a.size() < 3 || a.compare(0, 2, "--") != 0) { plain.push_back(a); continue; }
         if (a == "--validate") { o.validate = true; continue; }
+        if (a == "--scalar-range") { o.scalar = true; continue; }
         if (a == "--profile") { o.profile = true; continue; }
         if (a == "--low-latency") { o.lowLatency = true; continue; }
         if (a == "--quiet") { o.quiet = true; continue; }
@@ -632,12 +692,14 @@ Options parse(int argc, char** argv) {
         const char* v = argv[i];
         if (a == "--gpu") o.device = number(v, "--gpu", 0, 63);
         else if (a == "--q") { o.q = number(v, "--q", 1, 255); o.kbps = 0; }
+        else if (a == "--key-budget-pct") o.keyBudgetPct = number(v, "--key-budget-pct", 1, 100);
         else if (a == "--kbps") o.kbps = number(v, "--kbps", 0, 1000000);
         else if (a == "--fps") o.fps = number(v, "--fps", 1, 1000);
         else if (a == "--gop") o.gop = number(v, "--gop", 1, 1000000);
         else if (a == "--tools") o.tools = number(v, "--tools", 0, 0x7fffffff);
         else if (a == "--tiles") parseTiles(v, o);
         else if (a == "--recon") o.recon = v;
+        else if (a == "--cache") o.cache = v;
         else if (a == "--trace") o.trace = v;
         else fail("unknown option " + a);
     }

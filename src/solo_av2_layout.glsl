@@ -19,15 +19,15 @@ const uint C_QP=0u,C_DQ=1u,C_DEBT=3u,C_LAST_BYTES=4u,C_SEGMENTS=6u,C_CDEF_Y=7u,C
     C_CDEF_DAMP=23u,
     C_SAD=11u,C_FLAT=34u,C_SAD_AVG=35u,C_TEXTURE=36u,    // activity of this frame and before
     C_ACTIVITY=24u,C_SEEN=25u,C_MODEL=26u,C_BASE=31u,    // rate control, five words of C_MODEL
-    C_INTER=32u,C_KEY_AT=33u;
+    C_INTER=32u,C_KEY_AT=33u,C_KEY_TEXTURE=37u,C_KEY_Q=38u;
 const uint HEAD=64u;                            // assembled headers, 2 KiB
 const uint SEG=HEAD+512u;                       // pack segments {start,source}
 const uint TILE_BYTES=SEG+4u*256u;              // bytes per tile, size prefixes at +128
 const uint FRAMES=TILE_BYTES+256u;
 const uint LUMA_WORDS=PW*PH/4u, FRAME_WORDS=LUMA_WORDS*3u/2u;
 // Pictures: source, reconstruction, filter scratch and two references.
-const uint F_SRC=0u, F_REC=1u, F_TMP=2u, F_REF=3u;
-const uint PYR=FRAMES+5u*FRAME_WORDS;           // 1/4 and 1/8 luma, source then reference
+const uint F_SRC=0u, F_REC=1u, F_TMP=2u, F_REF=3u, F_GOLD=5u;
+const uint PYR=FRAMES+6u*FRAME_WORDS;           // 1/4 and 1/8 luma, source then reference
 const uint PYR4=LUMA_WORDS/16u, PYR8=LUMA_WORDS/64u, PYR_WORDS=PYR4+PYR8;
 const uint BLK=PYR+2u*PYR_WORDS;                // block description per cell
 const uint MV=BLK+CELLS;                        // motion per cell, (y<<16)|x, 1/8 pel
@@ -46,19 +46,23 @@ const uint STREAM=T_V+C_CAP*CELLS;              // range coder output, 64 words 
 const uint STREAM_CAP=64u;
 const uint CDFS=STREAM+STREAM_CAP*CELLS;
 // Two generations of adapted CDFs, one set per tile.
-const uint ARENA_WORDS=CDFS+2u*TILES*CDF_WORDS+16u;
+const uint SB_COUNT=CDFS+2u*TILES*CDF_WORDS;
+const uint SB_CAP=64u*(MODE_CAP+Y_CAP+2u*C_CAP),TAPE=SB_COUNT+SBS;
+const uint ARENA_WORDS=TAPE+SBS*SB_CAP+16u;
 const uint MAX_DRL=3u;                          // motion candidate index bits
 
 // Transport: statistics, then the temporal unit.
 const uint H_BYTES=0u, H_QP=1u, H_KEY=2u, H_STREAM=64u;
 
-const uint BLK_SKIP=4u, BLK_INTER=8u;
+const uint BLK_SKIP=4u, BLK_INTER=8u, BLK_GOLD=4096u;
 uint blkSize(uint b){return b&3u;}              // log2(size/8)
 uint blkY(uint b){return (b>>4)&15u;}
 uint blkUV(uint b){return (b>>8)&15u;}
 
 bool isInter(){return a[CTRL+C_INTER]!=0u;}      // false in key frames, planned or at scene cuts
 uint keyDistance(){return p.frame-a[CTRL+C_KEY_AT];}
+// Slot 0 is a periodic anchor. The first P after a refresh needs only LAST.
+bool twoRefs(){return GOLDEN && (keyDistance()&15u)!=1u;}
 uint curFrame(){return F_REF+(p.frame&1u);}
 uint refFrame(){return F_REF+((p.frame+1u)&1u);}
 uint planeStride(uint plane){return plane==0u?PW:PW/2u;}
@@ -124,6 +128,10 @@ uint log2u(uint v){return uint(findMSB(v));}
 void ingest(){
     uint id=gl_GlobalInvocationID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x*GX;
     if(id>=FRAME_WORDS)return;
+    if(p.wave!=0u){
+        if((keyDistance()&15u)==0u)a[FRAMES+F_GOLD*FRAME_WORDS+id]=a[FRAMES+curFrame()*FRAME_WORDS+id];
+        return;
+    }
     uint plane=0u,at=id,w=W,h=H,start=0u;
     if(id>=LUMA_WORDS){
         plane=1u+(id-LUMA_WORDS)/(LUMA_WORDS/4u);

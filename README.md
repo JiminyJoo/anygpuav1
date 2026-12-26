@@ -219,16 +219,18 @@ bash tools/build_obs_solo.sh
 
 ---
 
-## Solo GPU AV2（実験版 — Phase AV2-1）
+## Solo GPU AV2（実験版 — Phase AV2-2）
 
 本リポジトリには、**AV2 v1.0（`.obu`）** を専用ハードウェアエンコーダなしで純 Vulkan 1.1 Compute シェーダ単体から生成する独立エンコーダ（`src/solo_av2*` / `tools/solo_av2*`）も含まれています。詳細は [docs/solo-av2.md](docs/solo-av2.md) を参照してください。
 
-- **適合性検証**: 14 解像度（`16×16`〜`1920×1088` ＋ 手動 4K `3840×2160`）・Q 1〜255・フィルタ・タイル構成の全 58 条件で、**GPU 再構成 = VideoLAN `dav2d --strict 1` 厳密復号** かつ **RTX / Radeon 間の `.obu` バイト完全一致**を確認済み。
-- **1080p60・8 Mbps 実測（実写 2 種、180 枚）**:
-  - 実写 B: **VMAF 93.913 / PSNR-Y 37.476 dB / SSIM 0.99342**（対 AV1 Phase 11 BD-rate: VMAF **−31.1%** / PSNR-Y **−57.8%** / SSIM **−19.1%**）
-  - 実写 A: **VMAF 89.560 / PSNR-Y 33.507 dB / SSIM 0.97610**（対 AV1 Phase 11 BD-rate: VMAF **−13.1%** / PSNR-Y **−41.3%** / SSIM **−4.9%**）
-  - **速度**: RTX 5070 Ti で **227.3 / 339.9 fps**（60 Hz パイプ **0 / 1,198 late**）。2-CU 内蔵 Radeon は 720p5M で 37.8 / 44.7 fps（60 Hz 未達のため内蔵 GPU では AV1 版を推奨）。
-  - **現時点の制約**: P フレーム内イントラ未実装のため、場面反転を含む合成テスト `pattern`（+43% VMAF）等では AV1 Phase 11 より悪化します。
+- **適合性検証**: 14 解像度（`16×16`〜`1920×1088` ＋ 4K `3840×2160`）・Q 1〜255・ツール組合せ・タイル構成の全 81 条件 × 計 648 回符号化で、**GPU 再構成 = VideoLAN `dav2d --strict 1` 厳密復号**、**RTX / Radeon 間の `.obu` バイト一致**、および**協調 MSAC = 逐次 MSAC / 1 枚 = 2 枚投入の一致**を確認済み。
+- **1080p60・8 Mbps 実測（画質優先 `--tools 191`、実写 2 種 180 枚＋合成/未見素材）**:
+  - 実写 B: **VMAF 94.599 / PSNR-Y 37.449 dB / SSIM 0.99363**（対 AV1 Phase 11 BD-rate: VMAF **−36.7%** / PSNR-Y **−56.4%** / SSIM **−21.5%**）
+  - 実写 A: **VMAF 92.893 / PSNR-Y 34.087 dB / SSIM 0.97878**（対 AV1 Phase 11 BD-rate: VMAF **−21.5%** / PSNR-Y **−46.0%** / SSIM **−11.5%**）
+  - 合成・未見素材: P 内イントラ・GOLDEN 第 2 参照・並列 RD 量子化により、`pattern`（**−9.1% VMAF**）・`zoom`（**−1.9% VMAF**）・`motion`（**−43.8% VMAF**、レート超過 0.7% 以内）・未見 `fractal`（**−32.9% VMAF**）のすべてで AV1 Phase 11 を上回りました。
+- **速度 & リアルタイム性**:
+  - **RTX 5070 Ti（1080p8M）**: 画質維持＋16×8 タイル（`--tools 191 --tiles 16x8`）で **433.6 / 507.3 fps**（VMAF 94.18 / 91.06）、高速設定（`--tools 199`）で **732.2 / 936.8 fps**（60 Hz パイプ **0 / 1,198 late**、p99 4.1–4.5 ms）。
+  - **AMD Radeon 2-CU 内蔵 GPU（720p5M）**: 高速設定（`--tools 197`）で **68.0 / 79.2 fps**、720p30（`16x8`＋`--key-budget-pct 50`）で **0 / 718 late**（720p60 は未達のため内蔵 GPU 60 fps 配信には AV1 版を推奨）。
 - **ビルド**: Windows は `pwsh -NoProfile -File tools/build_solo_av2.ps1`、Linux は `bash tools/build_solo_av2.sh --snapshot-only`。
 
 ---

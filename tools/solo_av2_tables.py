@@ -38,6 +38,7 @@ CDFS = [
     ("intra_uv_mode", "m", (slice(None),), 7),
     ("cdef_idx0", "m", (slice(None),), 1),
     ("txtp_inter_dct_idtx", "m", (slice(None), slice(None)), 1),
+    ("single_ref", "m", (slice(None), 0), 1),
     ("inter_mode", "m", (slice(None),), 2),
     ("drl_idx", "m", (slice(None), slice(None)), 1),
     ("shell_lower", "mv", (5,), None),

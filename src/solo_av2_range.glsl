@@ -1,18 +1,12 @@
-// AV2 range coder: one workgroup per tile. Tokens are taken in batches of FEED.
-// Each batch runs in three steps:
-//  1. CDF adaptation. A lane owns the contexts that hash to it, so contexts
-//     adapt in parallel; every token is replaced by its two probabilities.
-//  2. Lane 0 alone follows the 16-bit range and the output position.
-//  3. The numbers to add to "low" are now independent of each other. All lanes
-//     add them into 16-bit digits and one pass resolves the carries.
-const uint RN=STAGE==S_RANGE?1u:0u;
-const uint FEED=128u,DIGITS=FEED*26u/16u+8u;
-shared uint cdf[RN*CDF_WORDS+4u];                // two 16-bit slots per word
-shared uint feed[RN*FEED+1u];                      // token, then probabilities
-shared uint steps_[RN*FEED+1u];                    // range | position << 16
-shared uint owned[RN*GX*FEED/32u+1u];              // tokens of each lane, one bit each
-shared uint digit[RN*DIGITS+1u];                   // digit[0] receives the carry
-shared uint cellStart[RN*64u+1u],cellPart[RN*128u+1u],rState[3];
+// AV2 MSAC. One workgroup per tile, with a separate compaction pass
+// so the serial state machines never wait for a superblock prefix scan.
+const uint RN=STAGE==S_RANGE?1u:0u,CP=STAGE==S_COMPACT?1u:0u;
+const uint FEED=128u,DIGITS=FEED*26u/16u+8u,BANKS=4u;
+shared uint cdf[RN*CDF_WORDS+4u];                 // two 16-bit slots per word
+shared uint feed[RN*BANKS*FEED+1u],steps_[RN*2u*FEED+1u];
+shared uint owned[RN*2u*32u*FEED/32u+1u];        // ping-pong bitmaps
+shared uint digit[RN*3u*DIGITS+1u],ends_[4],sizes_[4];
+shared uint cellStart[CP*64u+1u],cellPart[CP*128u+1u];
 // Minimum probabilities, (value + 1) / 8 in one nibble per symbol, by N.
 const uint MIN_PROB[8]=uint[](0u,0x8u,0xb6u,0xc84u,0xda74u,0xeb863u,0xeca753u,0xeca8642u);
 
@@ -36,7 +30,7 @@ uint adaptSymbol(uint token){
         storeContext();
         kAt=at;kN=n;
         uint w=at>>1;
-        uvec2 x=uvec2(cdf[w],cdf[w+1u]);
+        uvec2 x=uvec2(cdf[w],n>1u?cdf[w+1u]:0u);
         kLo=uvec4(x.x&0xffffu,x.x>>16,x.y&0xffffu,x.y>>16);
         if(n>3u){x=uvec2(cdf[w+2u],cdf[w+3u]);kHi=uvec4(x.x&0xffffu,x.x>>16,x.y&0xffffu,x.y>>16);}
         kCount=n>3u?kHi[n-4u]:kLo[n];
@@ -86,15 +80,57 @@ uint fetchToken(uint sb,uint index){
     if(index<c2)return a[T_U+id*C_CAP+index-(ends>>16)];
     return a[T_V+id*C_CAP+index-c2];
 }
-// Adds value << shift bits, the lowest bit at stream position "at".
+void compactTokens(){
+    uint sb=gl_WorkGroupID.y*SBW+gl_WorkGroupID.x,lane=gl_LocalInvocationID.x;
+    uint n=loadSuperblock(sb);
+    if(lane==0u)a[SB_COUNT+sb]=n;
+    for(uint i=lane;i<n;i+=GX)a[TAPE+sb*SB_CAP+i]=fetchToken(sb,i);
+}
+
+// Each contribution to low spans at most four base-65536 digits.
+uint digitBase;
 void addDigits(uint at,uint lo,uint hi){
-    uint h=(at>>4)+1u,s=15u-(at&15u);
+    uint h=digitBase+(at>>4)+1u,s=15u-(at&15u);
     uint d0=lo<<s,d1=(s==0u?0u:lo>>(32u-s))|(hi<<s);
     if((d0&0xffffu)!=0u)atomicAdd(digit[h],d0&0xffffu);
     if((d0>>16)!=0u)atomicAdd(digit[h-1u],d0>>16);
     if((d1&0xffffu)!=0u)atomicAdd(digit[h-2u],d1&0xffffu);
     if((d1>>16)!=0u)atomicAdd(digit[h-3u],d1>>16);
 }
+void addLow(uint t,uint r,uint at){
+    if((t>>31)!=0u){
+        uint hi,lo;umulExtended(t&0x3ffffffu,r,hi,lo);
+        addDigits(at+((t>>26)&31u)+14u,lo,hi);
+    }else if((t>>30)==0u)addDigits(at+14u,r-scaleRange(r,t>>15),0u);
+}
+
+// Only the output lane touches the unfinished digits or carries into the
+// previous words. The fractional part after a batch occupies at most 46 bits.
+uint word=0u,base;
+uvec3 partial=uvec3(0u);
+void emitBatch(uint offset,bool last){
+    uint used=((offset+14u)>>4)+2u,whole=offset>>5;
+    if(last)addDigits(offset+14u,16383u,0u);
+    for(uint i=0u;i<3u;i++)digit[digitBase+1u+i]+=partial[i];
+    uint carry=0u;
+    for(uint i=used;i>0u;){
+        i--;uint t=digit[digitBase+i]+carry;
+        digit[digitBase+i]=t&65535u;carry=i==0u?t:t>>16;
+    }
+    for(uint i=word;carry!=0u && i>0u;){
+        i--;uint t=a[base+i]+carry;carry=uint(t<carry);a[base+i]=t;
+    }
+    if(last){
+        uint h=digitBase+(offset>>4)+1u,b=offset&15u;
+        digit[h]=(digit[h]&~(65535u>>b))|(32768u>>b);
+        digit[h+1u]=0u;
+        whole++;
+    }
+    for(uint i=0u;i<whole;i++)a[base+word+i]=(digit[digitBase+1u+2u*i]<<16)|digit[digitBase+2u+2u*i];
+    word+=whole;
+    for(uint i=0u;i<3u;i++)partial[i]=2u*whole+1u+i<used?digit[digitBase+2u*whole+1u+i]:0u;
+}
+uint sbIndex(uint k,uint x0,uint y0,uint width){return (y0+k/width)*SBW+x0+k%width;}
 void rangeCode(){
     uint lane=gl_LocalInvocationID.x,ti=gl_WorkGroupID.x;
     if(ti>=TILES)return;
@@ -115,104 +151,118 @@ void rangeCode(){
         }
         cdf[i]=v;
     }
-    for(uint i=lane;i<DIGITS;i+=GX)digit[i]=0u;
-    uint base=STREAM+(y0*SBW+(y1-y0)*x0)*64u*STREAM_CAP,word=0u;   // finished 32-bit words
-    uint sbs=(y1-y0)*(x1-x0),k=0u,taken=0u,range=0x8000u,offset=0u;
-    uint sb=y0*SBW+x0,count=loadSuperblock(sb);
-    while(k<sbs){
-        uint fill=0u;
-        while(k<sbs && fill<FEED){
-            uint take=min(count-taken,FEED-fill);
-            for(uint i=fill+(lane+GX-fill%GX)%GX;i<fill+take;i+=GX)feed[i]=fetchToken(sb,taken+i-fill);
-            fill+=take;taken+=take;
-            if(taken==count){
-                k++;taken=0u;
-                barrier();
-                if(k<sbs){sb=(y0+k/(x1-x0))*SBW+x0+k%(x1-x0);count=loadSuperblock(sb);}
-            }
-        }
-        for(uint i=0u;i<FEED/32u;i++)owned[lane*(FEED/32u)+i]=0u;
-        barrier();
-        for(uint i=lane;i<fill;i+=GX){
-            uint t=feed[i];
-            if((t>>31)==0u)atomicOr(owned[(((t>>6)*0x9e3779b1u)>>16)%GX*(FEED/32u)+(i>>5)],1u<<(i&31u));
-        }
-        barrier();
-        for(uint w=0u;w<FEED/32u;w++){
-            uint m=owned[lane*(FEED/32u)+w];
-            while(m!=0u){
-                uint i=w*32u+uint(findLSB(m));
-                m&=m-1u;
-                feed[i]=adaptSymbol(feed[i]);
-            }
-        }
-        storeContext();
-        kN=0u;
+    base=STREAM+(y0*SBW+(y1-y0)*x0)*64u*STREAM_CAP;
+    uint width=x1-x0,sbs=(y1-y0)*width,k=0u,taken=0u,r=32768u,at=0u;
+    uint sb=y0*SBW+x0,count=a[SB_COUNT+sb],bytes=0u;
+    if(SCALAR){
         barrier();
         if(lane==0u){
-            uint r=range,at=offset,next=feed[0];
-            for(uint i=0u;i<fill;i++){
-                uint t=next;
-                next=feed[i+1u];
-                steps_[i]=r|(at<<16);
-                bool bypass=(t>>31)!=0u;
-                uint h=r>>8,x=(t>>30)!=0u?r:((h*(t>>15))>>7)&~7u;
-                x-=((h*(t&0x7fffu))>>7)&~7u;
-                uint d=142u-(floatBitsToUint(float(x))>>23);
-                r=bypass?r:x<<d;at+=bypass?(t>>26)&31u:d;
+            // Reference path: one invocation consumes the stream, adapting
+            // every symbol in order and accumulating its low end immediately.
+            digitBase=0u;
+            for(uint i=0u;i<DIGITS;i++)digit[i]=0u;
+            uint fill=0u;
+            for(k=0u;k<sbs;k++){
+                sb=sbIndex(k,x0,y0,width);count=a[SB_COUNT+sb];
+                for(uint j=0u;j<count;j++){
+                    uint t=a[TAPE+sb*SB_CAP+j];
+                    if((t>>31)==0u)t=adaptSymbol(t);
+                    addLow(t,r,at);
+                    if((t>>31)!=0u)at+=(t>>26)&31u;
+                    else{
+                        uint x=((t>>30)!=0u?r:scaleRange(r,t>>15))-scaleRange(r,t&32767u);
+                        uint d=15u-log2u(x);r=x<<d;at+=d;
+                    }
+                    if(++fill==FEED){
+                        emitBatch(at,false);at&=31u;fill=0u;
+                        for(uint i=0u;i<DIGITS;i++)digit[i]=0u;
+                    }
+                }
             }
-            rState[0]=r;rState[1]=at;
+            storeContext();emitBatch(at,true);
+            bytes=(word-1u)*4u+((at&31u)>>3)+1u;
         }
+    }else{
+        // Five independent roles fetch, adapt, normalize, add, and carry.
+        // Width 32 is a scheduling hint only. No lockstep execution is assumed.
+        uint role=lane>>5,f=lane&31u;
+        for(uint i=lane;i<2u*FEED;i+=GX)owned[i]=0u;
+        for(uint i=lane;i<3u*DIGITS;i+=GX)digit[i]=0u;
+        if(lane<4u)sizes_[lane]=0u;
         barrier();
-        range=rState[0];offset=rState[1];
-        for(uint i=lane;i<fill;i+=GX){
-            uint t=feed[i],s=steps_[i],r=s&0xffffu,at=s>>16;
-            if((t>>31)!=0u){
-                uint hi,lo;umulExtended(t&0x3ffffffu,r,hi,lo);
-                addDigits(at+((t>>26)&31u)+14u,lo,hi);
-            }else if((t>>30)==0u)addDigits(at+14u,r-scaleRange(r,t>>15),0u);
-        }
-        bool last=k==sbs;
-        barrier();
-        // The end marker rounds up to a set bit at "offset" followed by zeros.
-        if(last && lane==0u)addDigits(offset+14u,16383u,0u);
-        barrier();
-        uint used=((offset+14u)>>4)+2u,whole=offset>>5;
-        if(lane==0u){
-            uint c=0u;
-            for(uint i=used;i>0u;){i--;uint t=digit[i]+c;digit[i]=i==0u?0u:t&0xffffu;c=t>>16;if(i==0u)c=t;}
-            for(uint i=word;c!=0u && i>0u;){i--;uint t=a[base+i]+c;c=t<c?1u:0u;a[base+i]=t;}
-            if(last){
-                uint h=(offset>>4)+1u,b=offset&15u;
-                digit[h]=(digit[h]&~(0xffffu>>b))|(0x8000u>>b);
-                digit[h+1u]=0u;
+        for(uint cycle=0u;;cycle++){
+            uint b=cycle&3u,prev=(cycle-1u)&3u,mid=(cycle-2u)&3u,low=(cycle-3u)&3u;
+            if(role==0u){
+                uint fill=0u;
+                while(k<sbs && fill<FEED){
+                    uint take=min(count-taken,FEED-fill);
+                    for(uint i=fill+((f-fill)&31u);i<fill+take;i+=32u){
+                        uint t=a[TAPE+sb*SB_CAP+taken+i-fill];
+                        feed[b*FEED+i]=t;
+                        if((t>>31)==0u){
+                            uint owner=(((t>>6)*0x9e3779b1u)>>16)&31u;
+                            atomicOr(owned[(b&1u)*FEED+(i>>5)*32u+owner],1u<<(i&31u));
+                        }
+                    }
+                    taken+=take;fill+=take;
+                    if(taken==count && ++k<sbs){
+                        taken=0u;sb=sbIndex(k,x0,y0,width);count=a[SB_COUNT+sb];
+                    }
+                }
+                if(f==0u)sizes_[b]=fill;
             }
+            if(role==1u && cycle>=1u){
+                for(uint w=0u;w<FEED/32u;w++){
+                    uint addr=(prev&1u)*FEED+w*32u+f,m=owned[addr];
+                    owned[addr]=0u;
+                    while(m!=0u){
+                        uint i=prev*FEED+w*32u+uint(findLSB(m));m&=m-1u;
+                        feed[i]=adaptSymbol(feed[i]);
+                    }
+                }
+            }
+            if(role==2u && f==0u && cycle>=2u){
+                uint n=sizes_[mid],o=mid*FEED,to=(mid&1u)*FEED;
+                at&=31u;
+                for(uint i=0u;i<n;i++){
+                    uint t=feed[o+i];
+                    steps_[to+i]=r|(at<<16);
+                    uint h=r>>8,x=(t>>30)!=0u?r:((h*(t>>15))>>7)&~7u;
+                    x-=((h*(t&32767u))>>7)&~7u;
+                    uint d=142u-(floatBitsToUint(float(x))>>23);
+                    r=(t>>31)!=0u?r:x<<d;at+=(t>>31)!=0u?(t>>26)&31u:d;
+                }
+                ends_[mid]=at;
+            }
+            if(role==3u && cycle>=3u){
+                digitBase=((cycle-3u)%3u)*DIGITS;
+                for(uint i=f;i<sizes_[low];i+=32u){
+                    uint s=steps_[(low&1u)*FEED+i];
+                    addLow(feed[low*FEED+i],s&65535u,s>>16);
+                }
+                uint clear=((cycle-2u)%3u)*DIGITS;
+                for(uint i=f;i<DIGITS;i+=32u)digit[clear+i]=0u;
+            }
+            bool last=cycle>=4u && sizes_[low]==0u;
+            if(role==4u && f==0u && cycle>=4u){
+                digitBase=((cycle-4u)%3u)*DIGITS;
+                emitBatch(ends_[b],last);
+                if(last)bytes=(word-1u)*4u+((ends_[b]&31u)>>3)+1u;
+            }
+            barrier();
+            if(last)break;
         }
-        barrier();
-        if(last)whole++;
-        for(uint i=lane;i<whole;i+=GX)a[base+word+i]=(digit[1u+2u*i]<<16)|digit[2u+2u*i];
-        word+=whole;
-        if(last)break;
-        // Unfinished digits move to the front.
-        uint keep0=0u;
-        if(lane<used-2u*whole)keep0=digit[1u+2u*whole+lane];
-        barrier();
-        for(uint i=lane;i<used+2u;i+=GX)digit[i]=0u;
-        barrier();
-        if(lane<used-2u*whole)digit[1u+lane]=keep0;
-        offset&=31u;
-        barrier();
+        if(role==1u)storeContext();
     }
-    barrier();
-    // Bytes leave in big-endian order.
-    for(uint i=lane;i<word;i+=GX){
-        uint v=a[base+i];
-        a[base+i]=(v>>24)|((v>>8)&0xff00u)|((v<<8)&0xff0000u)|(v<<24);
-    }
-    if(lane==0u){
-        uint bytes=(word-1u)*4u+((offset&31u)>>3)+1u;
+    if(lane==(SCALAR?0u:128u)){
         a[TILE_BYTES+ti]=bytes;
         a[TILE_BYTES+128u+ti]=bytes-1u;
+        sizes_[0]=word;
+    }
+    memoryBarrierBuffer();barrier();
+    for(uint i=lane;i<sizes_[0];i+=GX){
+        uint v=a[base+i];
+        a[base+i]=(v>>24)|((v>>8)&0xff00u)|((v<<8)&0xff0000u)|(v<<24);
     }
     for(uint i=lane;i<CDF_WORDS;i+=GX)a[mine+i]=cdf[i];
 }

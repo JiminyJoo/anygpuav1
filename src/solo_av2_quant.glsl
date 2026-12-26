@@ -21,8 +21,8 @@ uint lambdaSAD(int dq){return uint(dq)*5u/4u;}
     else if(LG==4u)LINE(16u,LOAD,dctForward16,STORE)
 #define INVERSE16(LG,LOAD,STORE) if(LG==2u)LINE(4u,LOAD,dctInverse4,STORE) else if(LG==3u)LINE(8u,LOAD,dctInverse8,STORE) \
     else if(LG==4u)LINE(16u,LOAD,dctInverse16,STORE)
-#define FORWARD(LG,LOAD,STORE) FORWARD16(LG,LOAD,STORE) else LINE(32u,LOAD,dctForward32,STORE)
-#define INVERSE(LG,LOAD,STORE) INVERSE16(LG,LOAD,STORE) else LINE(32u,LOAD,dctInverse32,STORE)
+#define FORWARD(LG,LOAD,STORE) FORWARD16(LG,LOAD,STORE) else if(!FAST)LINE(32u,LOAD,dctForward32,STORE)
+#define INVERSE(LG,LOAD,STORE) INVERSE16(LG,LOAD,STORE) else if(!FAST)LINE(32u,LOAD,dctInverse32,STORE)
 int scanIndex(int x,int y,int n){
     int d=x+y;
     return d<n?d*(d+1)/2+x:n*n-(2*n-1-d)*(2*n-d)/2+x-(d-n+1);

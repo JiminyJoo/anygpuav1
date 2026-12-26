@@ -19,6 +19,7 @@ void laneLine(uint lane,out uint pl,out uint line){
 uint blockOf(uint pl,uint x,uint y){uint s=pl==0u?3u:2u;return tOwner[(y>>s)*4u+(x>>s)];}
 uint planeOf(uint i){return i<1024u?0u:i<1280u?1u:2u;}
 
+shared uint tGold[TX*16u+1u],tGoldError[TX*16u+1u];
 shared uint tLive[TX*48u+1u],tAny;
 int midPair(uint p0,uint p1,uint p2,uint p3,uint p4,uint p5,int t[6]){
     int s=int(p0&0xff00ffu)*t[0]+int(p1&0xff00ffu)*t[1]+int(p2&0xff00ffu)*t[2]+int(p3&0xff00ffu)*t[3]+
@@ -28,6 +29,25 @@ int midPair(uint p0,uint p1,uint p2,uint p3,uint p4,uint p5,int t[6]){
 }
 // Transforms, quantizes and reconstructs the live blocks. Columns, rows, then
 // the inverse rows and columns; a line crosses several blocks.
+// Gain in 1/256 squared steps relative to dropping the coefficient.
+// Compare nearest and one smaller magnitude, with an extra significance
+// cost at high frequencies. Saturate large gains before the prefix sum.
+int rdLevel(int f,int dq,int d,out int gain){
+    int v=abs(f)>>7,mag=(v+dq/2)/dq;
+    int frac=((v-mag*dq)*256)/dq;
+    int weight=22+2*min(d,12);
+    int bits=int(levelBits(mag)),lower=mag>1?int(levelBits(mag-1)):0;
+    if(mag>0 && 256+2*frac<((bits-lower)*weight>>3)){
+        mag--;frac+=256;bits=lower;
+    }
+    int l=min(mag,64);
+    gain=l==0?-8:max(0,l*(l*256+2*frac)-((bits*weight)>>3));
+    return f<0?-mag:mag;
+}
+uint gainStart(uint c,uint pl){
+    // Scan-order scratch is contiguous in Morton order for all square sizes.
+    return regionOffset(pl)+morton(uvec2(c&3u,c>>2))*(pl==0u?64u:16u);
+}
 void codeResidual(int dq,uvec2 cell){
     uint pl,line;
     laneLine(gl_LocalInvocationID.x,pl,line);
@@ -46,13 +66,51 @@ void codeResidual(int dq,uvec2 cell){
         if(tLive[b]==0u)continue;
         uint y=line&(n-1u),bits=0u,last=0u;
         FORWARD(lg,tWork[i+k],
-            int l=quantize(dctLine[k],dq,roundingZone(int(k),int(y),false));
+            // Preserve the transformed rows until all lanes have finished reading.
+            int l=RDOQ?dctLine[k]:quantize(dctLine[k],dq,roundingZone(int(k),int(y),false));
             tWork[T_LEV+i+k]=l;
-            if(l!=0){last=max(last,uint(scanIndex(int(k),int(y),int(n)))+1u);bits+=levelBits(l);}
+            if(!RDOQ && l!=0){last=max(last,uint(scanIndex(int(k),int(y),int(n)))+1u);bits+=levelBits(l);}
         )
         if(last!=0u){atomicMax(tEob[b],last);atomicAdd(tBits[b],bits);}
     }
     barrier();
+    if(RDOQ){
+        uint lane=gl_LocalInvocationID.x;
+        for(uint i=lane;i<1536u;i+=GX){
+            uint q=planeOf(i),r=i-regionOffset(q),stride=regionWidth(q),x=r%stride,y=r/stride;
+            uint c=blockOf(q,x,y),b=c*3u+q;
+            if(tLive[b]==0u)continue;
+            int n=(q==0u?8:4)<<tSize[c],xx=int(x)&(n-1),yy=int(y)&(n-1);
+            uint idx=uint(scanIndex(xx,yy,n));
+            int gain,l=rdLevel(tWork[T_LEV+i],dq,xx+yy,gain);
+            tWork[T_LEV+i]=l;
+            tWork[gainStart(c,q)+idx]=gain;
+            if(l!=0)atomicMax(tEob[b],idx+1u);
+        }
+        barrier();
+        // Maximize the accumulated gain minus the EOB bin and suffix cost.
+        // Blocks and planes scan independently, including the all-zero choice.
+        if(lane<48u && tEob[lane]!=0u){
+            uint start=gainStart(lane/3u,lane%3u),pick=0u;
+            int total=0,best=0;
+            for(uint j=0u;j<tEob[lane];j++){
+                int g=tWork[start+j];total+=g;
+                int score=total-16*(3+findMSB(j+1u));
+                if(g>=0 && score>best){best=score;pick=j+1u;}
+            }
+            tEob[lane]=pick;
+        }
+        barrier();
+        for(uint i=lane;i<1536u;i+=GX){
+            uint q=planeOf(i),r=i-regionOffset(q),stride=regionWidth(q),x=r%stride,y=r/stride;
+            uint c=blockOf(q,x,y),b=c*3u+q;
+            if(tEob[b]==0u)continue;
+            int n=(q==0u?8:4)<<tSize[c];
+            if(uint(scanIndex(int(x)&(n-1),int(y)&(n-1),n))>=tEob[b])tWork[T_LEV+i]=0;
+            else if(tWork[T_LEV+i]!=0)atomicAdd(tBits[b],levelBits(tWork[T_LEV+i]));
+        }
+        barrier();
+    }
     for(uint at=0u,n;at<w;at+=n){
         uint c=(line/unit)*4u+at/unit,lg=lg0+tSize[c],i=org+line*w+at;
         n=unit<<tSize[c];
@@ -86,7 +144,7 @@ void codeInter(){
         uvec2 c=cell+uvec2(lane&3u,lane>>2);
         bool in_=c.x<CW && c.y<CH;
         uint s=in_?blkSize(a[BLK+cellIndex(c)]):0u;
-        tSize[lane]=s;
+        tSize[lane]=s; tGoldError[lane]=0u;tGold[lane]=0u;
         tOwner[lane]=(((lane>>2)>>s)<<s)*4u+(((lane&3u)>>s)<<s);
         tMv[lane]=in_?a[MV+cellIndex(c)]:0u;
     }
@@ -155,6 +213,34 @@ void codeInter(){
         if(err!=0u)atomicAdd(tErrPred[blockOf(pl,x,y)*3u+pl],err);
     }
     barrier();
+    if(twoRefs()){
+        for(uint t=lane;t<256u;t+=GX){
+            uint x=(t&7u)*4u,y=t>>3;
+            uint o=pixelWord(F_SRC,0u,cell.x*8u+x,cell.y*8u+y);
+            atomicAdd(tGoldError[blockOf(0u,x,y)],sadWord(a[o],a[o+F_GOLD*FRAME_WORDS]));
+        }
+        barrier();
+        if(lane<16u){
+            uint b=tOwner[lane],n=8u<<tSize[b],v=tGoldError[b]+(lambdaSAD(dq)>>6);
+            // Compare MAE with a conservative fraction of the LAST RMS.
+            if(v<128u*n*n && (v/n)*(v/n)<tErrPred[b*3u]/2u)tGold[lane]=BLK_GOLD;
+        }
+        barrier();
+        if(lane<48u && tGold[lane/3u]!=0u)tErrPred[lane]=0u;
+        barrier();
+        for(uint t=lane;t<384u;t+=GX){
+            uint i=t*4u,pl=planeOf(i),r=i-regionOffset(pl),w=regionWidth(pl),x=r%w,y=r/w,b=blockOf(pl,x,y);
+            if(tGold[b]==0u)continue;
+            uvec2 o=cell*(pl==0u?8u:4u);
+            uint at=pixelWord(F_SRC,pl,o.x+x,o.y+y),v=a[at+F_GOLD*FRAME_WORDS],err=0u;
+            for(uint k=0u;k<4u;k++){
+                tPred[i+k]=int((v>>(8u*k))&255u);
+                int d=int((a[at]>>(8u*k))&255u)-tPred[i+k];tWork[i+k]=d;err+=uint(d*d);
+            }
+            atomicAdd(tErrPred[b*3u+pl],err);
+        }
+        barrier();
+    }
     // A residual below the price of a few bits is not worth transforming.
     uint least=mulShift8(uint(dq),uint(dq))>>4;
     if(lane==0u)tAny=0u;
@@ -194,7 +280,16 @@ void codeInter(){
             if(tCoded[b+1u]!=0u)word|=tEob[b+1u]<<11;
             if(tCoded[b+2u]!=0u)word|=tEob[b+2u]<<20;
             a[EOB+cellIndex(c)]=word;
-            a[BLK+cellIndex(c)]=tSize[lane]|BLK_INTER|(word==0u?BLK_SKIP:0u);
+            if(tGold[lane]!=0u)a[MV+cellIndex(c)]=0u;
+            if(INTRA_P && tSize[lane]<2u){
+                uint cost=0u,bits=word==0u?2u:6u;
+                for(uint j=b;j<b+3u;j++){
+                    cost+=tCoded[j]!=0u?tErrRec[j]:tErrPred[j];
+                    if(tCoded[j]!=0u)bits+=(tBits[j]+tEob[j]*4u+24u)>>3;
+                }
+                a[PRED+cellIndex(c)]=cost+mulShift8(lambdaSSE(dq,16u),bits);
+            }
+            a[BLK+cellIndex(c)]=tSize[lane]|BLK_INTER|tGold[lane]|(word==0u?BLK_SKIP:0u);
         }
     }
 }

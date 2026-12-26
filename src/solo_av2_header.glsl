@@ -61,8 +61,8 @@ void sequenceHeader(){
     bit(0u);bit(0u);                              // masked compound, temporal motion
     bits(4u,ORDER_BITS-1u);
     bit(0u);bit(1u);                              // reference bank, list reordering off
-    bit(0u);                                      // explicit reference map
-    bit(1u);bits(4u,0u);                          // one reference frame
+    bit(GOLDEN?1u:0u);                            // explicit reference map
+    bit(1u);bits(4u,GOLDEN?1u:0u);                // reference slots minus one
     bits(3u,0u);
     uniformBits(MAX_DRL-1u,5u);bit(0u);
     uniformBits(0u,3u);bit(0u);
@@ -94,7 +94,13 @@ void frameHeader(){
     bits(ORDER_BITS,keyDistance()&((1u<<ORDER_BITS)-1u));
     if(isInter()){
         bit(1u);bit(0u);bits(3u,0u);              // CDFs come from reference 0
-        bit(1u);                                  // refresh the only slot
+        if(GOLDEN){
+            // Closed-loop keys leave only slot 0 populated. Keep it as the
+            // anchor and refresh slot 1 for LAST on each inter picture.
+            bits(2u,(keyDistance()&15u)==0u?3u:2u);
+            bit(1u);bits(3u,twoRefs()?2u:1u);bit(uint(keyDistance()!=1u));
+            if(twoRefs())bit(0u);
+        }else bit(1u);
     }
     bit(0u);                                      // intra block copy
     if(isInter()){

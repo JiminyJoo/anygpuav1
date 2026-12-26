@@ -208,10 +208,19 @@ void codeIntra(){
     uint ti=gl_WorkGroupID.y;
     uvec4 tile=tileBounds(ti%TILE_COLS,ti/TILE_COLS);
     uint ly=gl_WorkGroupID.x;
-    if(2u*ly>p.wave || isInter())return;
+    if(2u*ly>p.wave || (!INTRA_P && isInter()))return;
     uvec2 cell=tile.xy+2u*uvec2(p.wave-2u*ly,ly);
     if(cell.x>=tile.z || cell.y>=tile.w)return;
     int dq=int(a[CTRL+C_DQ]);
+    bool trial=isInter();
+    uint interCost=0u;
+    if(trial){
+        if(cell.x+1u>=CW || cell.y+1u>=CH || blkSize(blockAt(cell))>1u)return;
+        interCost=a[PRED+cellIndex(cell)];
+        if(blkSize(blockAt(cell))==0u)for(uint j=1u;j<4u;j++)
+            interCost+=a[PRED+cellIndex(cell)+j%2u+(j/2u)*STRIDE];
+        if(interCost<mulShift8(lambdaSSE(dq,16u),125u))return;
+    }
     for(uint t=lane;t<384u;t+=GX){
         uint pl=t<256u?0u:t<320u?1u:2u,w=planeWidth(pl),r=t-planeOffset(pl);
         uvec2 o=cell*(pl==0u?8u:4u);
@@ -224,7 +233,7 @@ void codeIntra(){
     if(!whole && lane==0u)iTotal[1]=0xffffffffu;
     // Trial 0 codes one 16x16 block and moves its pixels to the second half of
     // iRec; trials 1 to 4 code the 8x8 blocks.
-    for(uint k=whole?0u:1u;k<5u;k++){
+    for(uint k=whole?0u:1u;k<(trial || (whole && FAST)?1u:5u);k++){
         uvec2 b=k==0u?uvec2(0u):uvec2((k-1u)&1u,(k-1u)>>1);
         if(cell.x+b.x>=CW || cell.y+b.y>=CH)continue;
         intraBlock(k==0u?1u:0u,cell,b*8u,k==0u?4u:3u,tile,dq);
@@ -233,7 +242,8 @@ void codeIntra(){
             barrier();
         }
     }
-    uint opt=iTotal[1]<=iTotal[0]?1u:0u;
+    if(trial && iTotal[1]+mulShift8(lambdaSSE(dq,16u),5u)>=interCost)return;
+    uint opt=trial || (whole && FAST) || iTotal[1]<=iTotal[0]?1u:0u;
     barrier();
     // Commit pixels, levels and block data of the winner.
     for(uint t=lane;t<96u;t+=GX){
