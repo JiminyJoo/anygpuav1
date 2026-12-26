@@ -2,7 +2,7 @@
 // zeros omitted. Four-wide edge chroma uses the short filter.
 // Shared memory limits how many groups run at once, so the prediction is
 // packed to bytes unless compound needs its signed intermediate values.
-const uint TX_WORDS=(stageID==17 || stageID==19)?1536:stageID==0 || stageID>=13?384:1;
+const uint TX_WORDS=wideStage?1536:stageID==0 || stageID>=13?384:1;
 shared int tx[TX_WORDS],prediction[compoundEnable!=0 || TX_WORDS==1?TX_WORDS:TX_WORDS/4];
 int predicted(uint i){return compoundEnable!=0?prediction[i]:(prediction[i>>2]>>(8*(i&3)))&255;}
 uint predictedWord(uint i){
@@ -34,15 +34,23 @@ uint bilinear(uint addr,uint stride,uint dx,uint dy){
 // Maximum scratch is 32*37 + 2*16*21 signed values, two in each word. The
 // Phase 10 quantizer reuses it, one word per coefficient in scan order.
 const uint LINE_WORDS=stageID>=13 && tapFilter!=0?(stageID==17?928:272):1;
+// Phase 11 can choose the eight-tap SHARP filter, with seven halo rows.
+const uint TAPS=(featureFlags2&1u)!=0?8:6,HALO=TAPS-1;
 shared int lines[(featureFlags>>31)!=0?TX_WORDS:LINE_WORDS];
 int lineAt(uint i){return bitfieldExtract(lines[i>>1],int(16*(i&1)),16);}
-uint lineBase(uint pl,uint side){return pl==0?0:side*(side+5)+(pl-1)*(side/2)*(side/2+5);}
+uint lineBase(uint pl,uint side){return pl==0?0:side*(side+HALO)+(pl-1)*(side/2)*(side/2+HALO);}
 // Pitches include the five halo samples and up to three alignment bytes.
 // Replicate the outermost pixel in words beyond either image edge.
 // Reuse transform memory before the prediction barrier.
 // Halved taps fit signed bytes: k = 0..3 in x, 4..5 in y.
+bool sharpMC=false;
 uvec2 packedTaps(int phase){
     uvec2 t=uvec2(0);
+    if(phase11()){
+        if(phase<8 && sharpMC)return sharpTaps(phase);
+        [[unroll]] for(int k=0;k<6;k++)t[(k+1)>>2]|=uint((tap(phase,k)>>1)&255)<<(8*((k+1)&3));
+        return t;
+    }
     [[unroll]] for(int k=0;k<4;k++)t.x|=uint((tap(phase,k)>>1)&255)<<(8*k);
     [[unroll]] for(int k=4;k<6;k++)t.y|=uint((tap(phase,k)>>1)&255)<<(8*k-32);
     return t;
@@ -50,22 +58,35 @@ uvec2 packedTaps(int phase){
 int filterSix(uint lo,uint hi,uvec2 taps){
 #ifdef SOLO_DP4A
     // Bias the pixels to signed bytes. The halved taps sum to 64.
+    if(phase11())return dot4(int(lo^0x80808080u),int(taps.x))+dot4(int(hi^0x80808080u),int(taps.y))+8192;
     return dot4(int(lo^0x80808080u),int(taps.x))+dot4(int((hi&0xffffu)^0x8080u),int(taps.y))+8192;
 #else
     int sum=0;
     [[unroll]] for(int k=0;k<4;k++)sum+=int((lo>>(8*k))&255)*bitfieldExtract(int(taps.x),8*k,8);
-    [[unroll]] for(int k=0;k<2;k++)sum+=int((hi>>(8*k))&255)*bitfieldExtract(int(taps.y),8*k,8);
+    [[unroll]] for(int k=0;k<int(TAPS)-4;k++)sum+=int((hi>>(8*k))&255)*bitfieldExtract(int(taps.y),8*k,8);
     return sum;
 #endif
 }
-uint haloBase(uint pl){if(wideTx())return pl==0?0:40*37+(pl-1)*24*21;return pl==0?0:24*21+(pl-1)*16*13;}
+int filterEight(uint lo,uint hi,uvec2 taps){
+#ifdef SOLO_DP4A
+    return dot4(int(lo^0x80808080u),int(taps.x))+dot4(int(hi^0x80808080u),int(taps.y))+8192;
+#else
+    int sum=0;
+    [[unroll]] for(int k=0;k<4;k++)sum+=int((lo>>(8*k))&255)*bitfieldExtract(int(taps.x),8*k,8);
+    [[unroll]] for(int k=0;k<4;k++)sum+=int((hi>>(8*k))&255)*bitfieldExtract(int(taps.y),8*k,8);
+    return sum;
+#endif
+}
+uvec2 polishTaps(int phase,bool sharp){sharpMC=sharp;return packedTaps(phase);}
+uint haloPitch(uint uv){return phase11()?(wideTx()?(uv==0?44:28):uv==0?28:20):wideTx()?(uv==0?40:24):uv==0?24:16;}
+uint haloBase(uint pl){if(phase11())return pl==0?0:wideTx()?44*39+(pl-1)*28*23:28*23+(pl-1)*20*15;if(wideTx())return pl==0?0:40*37+(pl-1)*24*21;return pl==0?0:24*21+(pl-1)*16*13;}
 void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
     [[unroll]] for(uint pl=0;pl<3;pl++){
-        uint uv=uint(pl!=0),n=side>>uv,pitch=wideTx()?(uv==0?40:24):uv==0?24:16;
+        uint uv=uint(pl!=0),n=side>>uv,pitch=haloPitch(uv);
         ivec2 size=ivec2(p.w,p.height)>>uv,v=uv==0?2*mv:mv;
         if(((v.x|v.y)&7)==0)continue;
-        ivec2 origin=ivec2(b)*(8>>uv)+(v>>3)-2;
-        for(uint j=lane;j<(n+5)*(pitch/4);j+=gl_WorkGroupSize.x){
+        ivec2 origin=ivec2(b)*(8>>uv)+(v>>3)-int(TAPS/2-1);
+        for(uint j=lane;j<(n+HALO)*(pitch/4);j+=gl_WorkGroupSize.x){
             int y=clamp(origin.y+int(j/(pitch/4)),0,size.y-1);
             int x=(origin.x>>2)+int(j%(pitch/4));
             uint pos=planeBase(pl)/4+y*(size.x/4)+clamp(x,0,size.x/4-1);
@@ -77,20 +98,23 @@ void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
     }
     barrier();
     [[unroll]] for(uint pl=0;pl<3;pl++){
-        uint uv=uint(pl!=0),n=side>>uv,pitch=wideTx()?(uv==0?40:24):uv==0?24:16;
+        uint uv=uint(pl!=0),n=side>>uv,pitch=haloPitch(uv);
         ivec2 v=uv==0?2*mv:mv;
         if(((v.x|v.y)&7)==0)continue;
-        uint left=haloBase(pl)+uint(((v.x>>3)-2)&3);
+        uint left=haloBase(pl)+uint(((v.x>>3)-int(TAPS/2-1))&3);
         int coeff=(n==4?8:0)+(v.x&7);
-        uint start=(v.y&7)==0?2*n:0,stop=(v.y&7)==0?(n+2)*n:(n+5)*n;
+        uint start=(v.y&7)==0?(TAPS/2-1)*n:0,stop=(v.y&7)==0?(n+TAPS/2-1)*n:(n+HALO)*n;
+        // The outer taps of the REGULAR filter are zero.
+        if(phase11() && !sharpMC && (v.y&7)!=0){start+=n;stop-=n;}
         uvec2 taps=packedTaps(coeff);
-        // Two neighbouring samples need seven bytes, at most three words.
+        // Two neighbouring samples need at most nine bytes, three words.
         for(uint j=start+2*lane;j<stop;j+=2*gl_WorkGroupSize.x){
             uint at=left+(j>>findMSB(n))*pitch+(j&(n-1)),shift=8*(at&3);
             uint w0=uint(tx[at>>2]),w1=uint(tx[(at>>2)+1]),w2=uint(tx[(at>>2)+2]);
             if(shift!=0){w0=(w0>>shift)|(w1<<(32-shift));w1=(w1>>shift)|(w2<<(32-shift));}
             int even=(filterSix(w0,w1,taps)+2)>>2;
-            int odd=(filterSix((w0>>8)|(w1<<24),w1>>8,taps)+2)>>2;
+            if(phase11() && shift!=0)w2>>=shift;
+            int odd=(filterSix((w0>>8)|(w1<<24),phase11()?(w1>>8)|(w2<<24):w1>>8,taps)+2)>>2;
             lines[(lineBase(pl,side)+j)>>1]=(even&65535)|(odd<<16);
         }
     }
@@ -101,10 +125,19 @@ ivec2 verticalMC(uint pl,uint side,uint i,ivec2 mv){
     int phase=((pl==0?2:1)*mv.y)&7;
     ivec2 sum=ivec2(0);
     if(phase==0){
-        int word=lines[(at+2*n)>>1];
+        int word=lines[(at+(TAPS/2-1)*n)>>1];
         return clamp((ivec2(bitfieldExtract(word,0,16),word>>16)+8)>>4,ivec2(0),ivec2(255));
     }
     int coeff=(n==4?8:0)+phase;
+    if(phase11()){
+        uvec2 taps=packedTaps(coeff);
+        [[unroll]] for(int k=0;k<8;k++){
+            if((k==0 || k==7) && !sharpMC)continue;
+            int word=lines[(at+k*n)>>1];
+            sum+=bitfieldExtract(int(taps[k>>2]),8*(k&3),8)*ivec2(bitfieldExtract(word,0,16),word>>16);
+        }
+        return clamp((sum+512)>>10,ivec2(0),ivec2(255));
+    }
     [[unroll]] for(int k=0;k<6;k++){
         int word=lines[(at+k*n)>>1];
         sum+=tap(coeff,k)*ivec2(bitfieldExtract(word,0,16),word>>16);
@@ -130,7 +163,13 @@ int compoundPixel(uint pl,uint side,uint i,uint pos,uint w,ivec2 mv){
     [[unroll]] for(int k=0;k<6;k++)sum+=tap(dy,k)*lineAt(at+k*n);
     return (sum+64)>>7;
 }
-uint reconstructed(uint pos){return (a[current()+pos/4]>>(8*(pos&3)))&255;}
+uint reconstructed(uint pos){
+    // Within one group of the tile pass, neighbours come from earlier barriers.
+    if(tilePass())return (shared_a[current()+pos/4]>>(8*(pos&3)))&255;
+    return (a[current()+pos/4]>>(8*(pos&3)))&255;
+}
+// Smooth predictor weights of all sizes; those of size n start at n - 4.
+shared uint smoothWeight[intraOnly?64:1];
 shared uint edges[64],corner,chosen;
 shared uint modeCosts[7];
 shared uint uvEdges[64],uvCorner[2],uvChosen,uvCosts[5];
@@ -139,8 +178,7 @@ int predictUV(uint mode,uint pl,uint n,uint i){
     uint x=i%n,y=i/n,base=(pl-1)*32;
     int l=int(uvEdges[base+y]),t=int(uvEdges[base+16+x]);
     if(mode>=9 && mode<=11){
-        uint wt=n==16?Sm_Weights_Tx_16x16:n==8?Sm_Weights_Tx_8x8:Sm_Weights_Tx_4x4;
-        int wx=int(src[wt+x]),wy=int(src[wt+y]);
+        int wx=int(smoothWeight[n-4+x]),wy=int(smoothWeight[n-4+y]);
         if(mode==10)return (wy*t+(256-wy)*int(uvEdges[base+n-1])+128)>>8;
         if(mode==11)return (wx*l+(256-wx)*int(uvEdges[base+16+n-1])+128)>>8;
         return (wx*l+(256-wx)*int(uvEdges[base+16+n-1])+wy*t+(256-wy)*int(uvEdges[base+n-1])+256)>>9;
@@ -156,8 +194,7 @@ int predictY(uint mode,uint n,uint i){
     if(mode==1)return t;
     if(mode==2)return l;
     if(mode>=9 && mode<=11){
-        uint wt=n==32?Sm_Weights_Tx_32x32:n==16?Sm_Weights_Tx_16x16:n==8?Sm_Weights_Tx_8x8:Sm_Weights_Tx_4x4;
-        int wx=int(src[wt+x]),wy=int(src[wt+y]);
+        int wx=int(smoothWeight[n-4+x]),wy=int(smoothWeight[n-4+y]);
         if(mode==10)return (wy*t+(256-wy)*int(edges[n-1])+128)>>8;
         if(mode==11)return (wx*l+(256-wx)*int(edges[32+n-1])+128)>>8;
         return (wx*l+(256-wx)*int(edges[32+n-1])+wy*t+(256-wy)*int(edges[n-1])+256)>>9;
@@ -173,6 +210,7 @@ void intraDC(uvec2 b,uint side,uint lane){
     uint plane=k<width?0:k<width*3/2?1:2,uv=uint(plane!=0);
     uint n=side>>uv,j=k&((width>>uv)-1);
     uvec2 local=tileLocal(b);
+    if(lane<60)smoothWeight[lane]=src[lane<4?Sm_Weights_Tx_4x4+lane:lane<12?Sm_Weights_Tx_8x8+lane-4:lane<28?Sm_Weights_Tx_16x16+lane-12:Sm_Weights_Tx_32x32+lane-28];
     if(lane<7)modeCosts[lane]=0;
     if(lane<5)uvCosts[lane]=0;
     for(uint axis=lane/(2*width);axis<2;axis+=gl_WorkGroupSize.x/(2*width)){
@@ -204,12 +242,33 @@ void intraDC(uvec2 b,uint side,uint lane){
         dcPred[lane]=count==0?128:(dcPred[lane]+count/2)/count;
     }
     barrier();
+    const uint thin=phase11() && side>8?2:1;
+    const bool hadamard=phase11() && !lowLatency();
     if(advanced()){
         // Each aligned source word is shared by all predictors.
         // Each partial sum fits 16 bits, including the full 16x16 SAD.
+        // Phase 11 tests a checkerboard of the block, above 720 rows with
+        // Hadamard-transformed 4x4 residuals.
         uvec3 sum=uvec3(0);
         uvec2 sExtra=uvec2(0);
-        for(uint j=lane;j<side*side/4;j+=gl_WorkGroupSize.x){
+        if(hadamard)for(uint t=lane;t<side*side/32;t+=gl_WorkGroupSize.x){
+            uint i=2*t+((8*t/side)&1),bx=4*(i%(side/4)),by=4*(i/(side/4));
+            uint words[4];
+            [[unroll]] for(uint y=0;y<4;y++)words[y]=src[SRC+(b.y*8+by+y)*(p.w/4)+2*b.x+bx/4];
+            [[unroll]] for(uint m=0;m<7;m++){
+                ivec4 d[4];
+                [[unroll]] for(uint y=0;y<4;y++)[[unroll]] for(uint x=0;x<4;x++)
+                    d[y][x]=int((words[y]>>(8*x))&255)-predictY(intraModes[m],side,(by+y)*side+bx+x);
+                [[unroll]] for(uint y=0;y<4;y++){
+                    ivec2 u=d[y].xy+d[y].zw,v=d[y].xy-d[y].zw;
+                    d[y]=ivec4(u.x+u.y,u.x-u.y,v.x+v.y,v.x-v.y);
+                }
+                ivec4 e0=d[0]+d[2],e1=d[1]+d[3],e2=d[0]-d[2],e3=d[1]-d[3];
+                ivec4 z=abs(e0+e1)+abs(e0-e1)+abs(e2+e3)+abs(e2-e3);
+                atomicAdd(modeCosts[m],uint(z.x+z.y+z.z+z.w)/thin);
+            }
+        }else for(uint t=lane;t<side*side/4/thin;t+=gl_WorkGroupSize.x){
+            uint j=thin*t+(thin-1)*((8*t/side)&1);
             uint pos=(b.y*8+4*j/side)*(p.w/4)+2*b.x+j%(side/4);
             uint word=src[SRC+pos];
             [[unroll]] for(uint k=0;k<4;k++){
@@ -224,7 +283,8 @@ void intraDC(uvec2 b,uint side,uint lane){
                 }
             }
         }
-        if(wideTx()){
+        if(hadamard){
+        }else if(wideTx()){
             atomicAdd(modeCosts[0],sum.x&65535);atomicAdd(modeCosts[1],sum.x>>16);
             atomicAdd(modeCosts[2],sum.y&65535);atomicAdd(modeCosts[3],sum.y>>16);
             atomicAdd(modeCosts[4],sum.z);
@@ -243,7 +303,7 @@ void intraDC(uvec2 b,uint side,uint lane){
                 modeCosts[lane]=(total>>(16*(lane&1)))&65535;
             }
         }
-        if(phase9()){
+        if(phase9() && !hadamard){
             atomicAdd(modeCosts[5],sExtra.x);
             atomicAdd(modeCosts[6],sExtra.y);
         }
@@ -255,7 +315,8 @@ void intraDC(uvec2 b,uint side,uint lane){
         uvec2 vsum=uvec2(0);
         for(uint p2=1;p2<=2;p2++){
             uint w2=p.w>>1;
-            for(uint j=lane;j<carea/4;j+=gl_WorkGroupSize.x){
+            for(uint t=lane;t<carea/4/thin;t+=gl_WorkGroupSize.x){
+                uint j=thin*t+(thin-1)*((8*t/cn)&1);
                 uint pos=planeBase(p2)/4+(b.y*4+4*j/cn)*(w2/4)+b.x+j%(cn/4);
                 uint word=src[SRC+pos];
                 [[unroll]] for(uint k=0;k<4;k++){
@@ -283,16 +344,16 @@ void intraDC(uvec2 b,uint side,uint lane){
     if(lane==0){
         uint best=0;
         uint nModes=phase9()?7u:5u;
-        for(uint i=1;i<nModes;i++)if(modeCosts[i]+(i<=2?side*2:side)<modeCosts[best])best=i;
+        for(uint i=1;i<nModes;i++)if(modeCosts[i]+(i<=2?side*2:side)/thin<modeCosts[best])best=i;
         chosen=local==uvec2(0)?0:intraModes[best];
         uvChosen=0;
         if(qualityPlus() && local!=uvec2(0)){
             uint ub=0;
-            if(uvCosts[1]+side<uvCosts[ub])ub=1;
-            if(uvCosts[2]+side<uvCosts[ub])ub=2;
+            if(uvCosts[1]+side/thin<uvCosts[ub])ub=1;
+            if(uvCosts[2]+side/thin<uvCosts[ub])ub=2;
             if(phase9()){
-                if(uvCosts[3]+side<uvCosts[ub])ub=3;
-                if(uvCosts[4]+side<uvCosts[ub])ub=4;
+                if(uvCosts[3]+side/thin<uvCosts[ub])ub=3;
+                if(uvCosts[4]+side/thin<uvCosts[ub])ub=4;
             }
             uvChosen=ub==0?0:ub==1?9:ub==2?12:ub==3?10:11;
         }
@@ -443,7 +504,7 @@ void quantize10(uint idx,uint side,uint lane,bool isInter){
         if(best!=0)atomicMax(bestEnd[pl],best+1);
     }
     barrier();
-    if(lane<3)ends[lane]=bestEnd[lane]==0?0:((bestEnd[lane]-1)&1023)+1;
+    if(lane<3)ends[lane]=bestEnd[lane]==0 ?0:((bestEnd[lane]-1)&1023)+1;
     for(uint j=lane;j<area*3/2;j+=gl_WorkGroupSize.x)tx[j]=0;
     barrier();
     for(uint pl=0;pl<3;pl++){
@@ -462,9 +523,10 @@ void quantize10(uint idx,uint side,uint lane,bool isInter){
     }
     barrier();
 }
+void transformBlock(uvec2 b,uint side,uint id,uint lane);
 void transform(uint id,uint lane){
     uvec2 b;
-    bool isInter=stageID>=13 && stageID!=19;
+    bool isInter=!intraStage();
     if(isInter){
         if(stageID==18){
             uint k=gl_WorkGroupID.y;
@@ -494,10 +556,15 @@ void transform(uint id,uint lane){
             if(big)return;
         }
     }
-    uint idx=cell(b),side=wideTx()?32:stageID==13?16:(stageID==14 || stageID==18)?8:span(b)*8,area=side*side;
+    transformBlock(b,wideTx()?32:stageID==13?16:(stageID==14 || stageID==18)?8:span(b)*8,id,lane);
+}
+void transformBlock(uvec2 b,uint side,uint id,uint lane){
+    const bool isInter=!intraStage();
+    uint idx=cell(b),area=side*side;
     bool pair=compoundEnable!=0 && isInter && refId(idx)==2;
     mcReference=isInter && refId(idx)==1?GOLDEN:previous();
     ivec2 mv=unpackMV(a[MV+idx]);
+    if(phase11() && isInter)sharpMC=a[FILTER+idx]!=0;
     if(teacher() && stageID==17)mv=unpackMV(a[CONSENSUS+a[WIDE_JOBS+id]]);
     if(lane==0){lastY=0;prevY=0;txKind=0;}
     if((multiTx==1 || (multiTx==2 && !isInter)) && lane<4)energy[lane]=0;
@@ -672,8 +739,35 @@ void transform(uint id,uint lane){
                 (ends[0]+ends[1]+ends[2]+3)/4;
             atomicAdd(h[r],sse);atomicAdd(h[r+5],rate);
         }
-        a[current()+pos]=word;
+        if(tilePass())shared_a[current()+pos]=word;
+        else a[current()+pos]=word;
         if(p.trace!=0 && !filters())h[RECON+pos]=word;
     }
 }
-
+// Phase 11: one group codes all intra blocks of a tile in dependency order, so
+// the whole pass is one dispatch instead of one per tile-local diagonal.
+// Slots follow 32x32 units in raster order, then their quadrants. A quadrant in
+// a short last row holds two 8x8 blocks.
+shared uint slots[stageID==22?32:1];
+void tileIntra(uint id,uint lane){
+    uvec2 tile=uvec2(id%tileCols(),id/tileCols()),from=tileOrigin(tile),size=tileOrigin(tile+1)-from;
+    uint units=size.x/4,count=8*units*((min(size.y,p.height/8-from.y)+3)/4);
+    if(lane<32)slots[lane]=0;
+    barrier();
+    for(uint s=lane;s<count;s+=gl_WorkGroupSize.x){
+        uvec2 b=from+4*uvec2(s/8%units,s/8/units)+2*uvec2((s>>1)&1,(s>>2)&1);
+        if(b.y>=p.height/8)continue;
+        b.x+=s&1;
+        if((s&1)!=0 && span(b)==2)continue;
+        uint idx=cell(b);
+        if(a[INTRA+idx]!=0)atomicOr(slots[s/32],1u<<(s&31));
+    }
+    barrier();
+    for(uint w=0;w<(count+31)/32;w++)for(uint todo=slots[w];todo!=0;todo&=todo-1){
+        uint s=32*w+findLSB(todo);
+        uvec2 b=from+4*uvec2(s/8%units,s/8/units)+uvec2(2*((s>>1)&1)+(s&1),2*((s>>2)&1));
+        transformBlock(b,span(b)*8,0,lane);
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

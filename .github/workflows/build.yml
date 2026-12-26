@@ -1,4 +1,4 @@
-name: Solo GPU AV1 CI
+name: Solo GPU AV1 / AV2 CI
 
 on:
   push:
@@ -23,6 +23,8 @@ jobs:
         run: bash tools/build_solo.sh --rebuild-shaders
       - name: Build shared C-ABI core library
         run: bash tools/build_solo_core.sh
+      - name: Generate AV2 tables & compile/validate SPIR-V + CLI
+        run: bash tools/build_solo_av2.sh --snapshot-only
       - name: Check bash script syntax & Python imports
         run: |
           for s in tools/*.sh; do
@@ -41,3 +43,4 @@ jobs:
         run: |
           python -c "import sys, json, hashlib, pathlib; m=json.loads(pathlib.Path('models/solo-v2-jev-v2.json').read_text()); d=m.pop('sha256'); assert hashlib.sha256(json.dumps(m,sort_keys=True,separators=(',',':')).encode()).hexdigest()==d; print('Jev v2 model SHA-256 OK')"
           python -c "import sys; sys.path.insert(0,'tools'); import solo_table_inputs; t=solo_table_inputs.load_tables(); assert len(t)>20; print('AV1 tables snapshot OK:', len(t))"
+          python -c "import json, pathlib; t=json.loads(pathlib.Path('tools/solo_av2_tables.json').read_text()); assert len(t)>5; print('AV2 tables snapshot OK:', len(t))"

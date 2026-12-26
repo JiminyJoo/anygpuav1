@@ -8,15 +8,16 @@
 extern "C" {
 #endif
 
-/* Verified Solo GPU AV1 preset flag masks */
+/* Verified Solo GPU AV1 preset flag masks (64-bit; every mask up to Phase 10 fits in 32 bits) */
+#define SOLO_FLAGS_PHASE11  8356593575ull /* Phase 11: propagated motion field, switchable SHARP filter, parallel tokens */
 #define SOLO_FLAGS_PHASE10   4061626279u /* Phase 10: context-aware RD quantizer, layered quality, donor-tile CDFs */
 #define SOLO_FLAGS_PHASE9    1914142631u /* Phase 9: unlocked 256px ME, 7-mode Intra, 5-mode Chroma, proj GOLDEN, Wave64 CDEF */
-#define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE10
+#define SOLO_FLAGS_QUALITY   SOLO_FLAGS_PHASE11
 #define SOLO_FLAGS_PHASE8B    840400807u /* Phase 8B: full 16x16 ME, chroma 3-mode ADST, balanced 60 tiles, Jev v2 */
 #define SOLO_FLAGS_BALANCED   303529895u /* Phase 8A: balanced 60 tiles, Jev v2 (faster on iGPUs / older GPUs) */
 #define SOLO_FLAGS_FAST        35094439u /* Phase 7B: Jev v2, legacy tile grid */
 #define SOLO_FLAGS_RULE_V2       491431u /* Phase 5: rule-based 8x8 split + 32x32 TX */
-#define SOLO_FLAGS_DEFAULT   0xFFFFFFFFu
+#define SOLO_FLAGS_DEFAULT   UINT64_MAX /* the 32-bit value 0xFFFFFFFF of earlier versions is accepted too */
 
 typedef enum SoloQueueMode {
     SOLO_QUEUE_AUTO     = 0,
@@ -55,7 +56,7 @@ typedef struct SoloConfig {
     uint32_t    qindex;       /* Initial/fixed quantizer index 1..255 (default 160 if 0) */
     uint32_t    gop;          /* Keyframe interval in frames (default 120 if 0) */
     uint32_t    deadzone;     /* Quantization deadzone 32..128 (default 48 if 0) */
-    uint32_t    flags;        /* SOLO_FLAGS_* or SOLO_FLAGS_DEFAULT (Quality) */
+    uint64_t    flags;        /* SOLO_FLAGS_* or SOLO_FLAGS_DEFAULT (Quality) */
     uint32_t    warmup;       /* Cold-start warmup frames (0..1000) */
     int32_t     queue_mode;   /* SoloQueueMode */
     int32_t     input_mode;   /* SoloInputMode */
@@ -76,8 +77,8 @@ typedef struct SoloEncoder SoloEncoder;
 /* Fill cfg with safe defaults (Quality preset, 60 fps, 8000 kbps, GOP 120). */
 void solo_config_default(SoloConfig *cfg);
 
-/* Map preset name ("quality"/"10", "9", "8b", "balanced", "fast", "rule") to flags, or 0 if unknown. */
-uint32_t solo_preset_flags(const char *name);
+/* Map preset name ("quality"/"11", "10", "9", "8b", "balanced", "fast", "rule") to flags, or 0 if unknown. */
+uint64_t solo_preset_flags(const char *name);
 
 /* Scale user kbps for non-60fps streams so GPU rate control hits exact target rate. */
 uint32_t solo_effective_kbps(uint32_t kbps, uint32_t fps_num, uint32_t fps_den);

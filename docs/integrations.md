@@ -10,8 +10,9 @@
 - **色空間**: 8-bit BT.709 Limited Range (SDR)。
 - **アセット配置**: 実行時には `solo_v2.spv` と `av1_tables_v2.bin` が必要です。`solo_v2_dp4a.spv` は任意で、同じ場所にあれば Vulkan 1.3 の整数内積が速い GPU で自動的に使います (出力は同一)。プラグイン/実行ファイルと同じフォルダに置くだけで自動検出されます (`SOLO_DIR` 環境変数での上書きも可)。
 - **プリセット**:
-  - `quality` (`4061626279`, Phase 10): 既定・推奨。文脈を考慮する RD 量子化・階層的な QP 配分・前フレームからの CDF 引き継ぎ。`10` / `phase10` / `hq` でも指定可。
-  - `9` (`1914142631`, Phase 9): 前の主力。
+  - `quality` (`8356593575`, Phase 11): 既定・推奨。動き場の伝搬・ブロックごとの補間フィルター切替・WHT によるイントラ判定。`11` / `phase11` / `hq` でも指定可。
+  - `10` (`4061626279`, Phase 10): 前の主力。文脈を考慮する RD 量子化・階層的な QP 配分・前フレームからの CDF 引き継ぎ。
+  - `9` (`1914142631`, Phase 9): 旧主力。
   - `8b` (`840400807`, Phase 8B): 旧主力（高画質＋軽量 ME）。
   - `balanced` (`303529895`, Phase 8A): 軽量・省電力。内蔵 GPU (iGPU) や旧世代 GPU で 720p60 0 遅延を最優先する場合に推奨。
   - `fast` (`35094439`, Phase 7B): 従来タイル構成の Jev v2。
@@ -44,7 +45,7 @@
 
 ### 主な設定項目
 - **Vulkan GPU**: システム上の Vulkan GPU を自動列挙して選択。
-- **Preset**: `Quality (Phase 10)` / `Phase 9` / `Phase 8B` / `Balanced (Phase 8A)` / `Fast (Phase 7B)` / `Legacy Rule v2`。
+- **Preset**: `Quality (Phase 11)` / `Phase 10` / `Phase 9` / `Phase 8B` / `Balanced (Phase 8A)` / `Fast (Phase 7B)` / `Legacy Rule v2`。
 - **Rate Control**: `CBR` (ライブ配信中の動的ビットレート変更 `OBS_ENCODER_CAP_DYN_BITRATE` 対応) または `CQP` (固定 qindex)。
 - **Keyframe Interval**: 秒指定 (既定 2 秒)。任意フレームレート (24/30/60/120 fps) に応じてビットレート予算を自動補正します。
 - **Cold-Start Warmup Frames**: 既定 8。配信開始直後のシェーダ/クロック初動遅延スパイクを抑制します。

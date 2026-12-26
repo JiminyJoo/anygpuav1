@@ -8,6 +8,7 @@ def main():
     parser.add_argument('--devices',type=int,nargs='+',default=[0,1])
     parser.add_argument('--flags',type=int,default=0)
     parser.add_argument('--kbps',type=int,default=0,help='exercise adaptive rate control, including v2 quality mode')
+    parser.add_argument('--heights',type=int,nargs='+',default=[8,16,24,32,40,48,56,64,72,128])
     parser.add_argument('--skip-validation',action='store_true')
     parser.add_argument('--out')
     args=parser.parse_args()
@@ -18,10 +19,10 @@ def main():
     else:env['VK_INSTANCE_LAYERS']='VK_LAYER_KHRONOS_validation' 
     print(folder,flush=True)
     proof=[]
-    for k,h in enumerate([8,16,24,32,40,48,56,64,72,128]):
+    for k,h in enumerate(args.heights):
         w=64 if k==0 else 192
         n=7
-        q=[20,21,60,61,120,121,130,220,255,90][k]
+        q=[20,21,60,61,120,121,130,220,255,90][k%10]
         y=w*h
         rng=random.Random(191+k)
         src=folder/'pattern.yuv'

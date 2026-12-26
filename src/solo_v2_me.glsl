@@ -5,6 +5,7 @@ void beginFrame(){
         a[j]=0;a[j+1]=j==CHILD_INDIRECT?4:1;a[j+2]=1;
     }
     for(uint j=36;j<=49;j++)a[CTRL+j]=0;
+    if(phase11()){a[HEAVY_INDIRECT]=0;a[HEAVY_INDIRECT+1]=1;a[HEAVY_INDIRECT+2]=1;}
     if(advanced())for(uint i=0;i<48;i++){
         a[INDIRECT+3*i]=0;a[INDIRECT+3*i+1]=1;a[INDIRECT+3*i+2]=1;
     }
@@ -16,6 +17,7 @@ void beginFrame(){
             q0=min(p.q,uint(clamp(212-int(clamp(bpk,800u,9000u))*13/1000,80,210)));
         }
         a[CTRL+5]=q0;a[CTRL+6]=0;a[CTRL+7]=0;
+        if(phase11())a[KEY_FLOOR]=0;
     }
     a[CTRL+4]=p.kbps==0?p.q:a[CTRL+5];
 }
@@ -38,7 +40,9 @@ void rateControl(){
     if(p.kbps==0)return;
     int q=int(a[CTRL+5]),budget=int((p.kbps*1000+240)/480);
     if(phase10() && !inter()){
-        a[CTRL+4]=uint(clamp(q-(p.frame==0?18:p.height<=720?-8:22),32,240));
+        int key=q-(p.frame==0?18:p.height<=720?-8:22);
+        if(phase11() && p.height<=720)key=p.frame==0?q-6:max(key,min(int(a[KEY_FLOOR]),q+56));
+        a[CTRL+4]=uint(clamp(key,32,240));
         return;
     }
     if(!inter()){
@@ -76,6 +80,12 @@ void finishFrame(uint bytes){
     int budget=int((p.kbps*1000+240)/480),error=int(bytes)-budget;
     int debt=clamp(int(a[CTRL+6])+error,-30*budget,30*budget);
     a[CTRL+6]=uint(debt);
+    if(phase11() && !inter() && p.height<=720){
+        // Small GPUs run these sizes in real time, where a keyframe has to fit
+        // in one frame interval. About 44 QP steps halve its size.
+        int target=5*budget/2;
+        a[KEY_FLOOR]=uint(max(0,int(qp())+127*(int(bytes)-target)/(int(bytes)+target)));
+    }
     if(inter()){
         // Amortize the extra three frame budgets across the GOP.
         int target=budget-budget*3/int(max(p.gop,6u))-clamp(debt/26,-budget/3,budget/3);
@@ -347,6 +357,7 @@ void refine(uint id,uint lane){
     if(lane==0){
         a[INTRA+cell(b)]=uint(!inter());
         if(goldenEnable!=0)a[REF_ID+cell(b)]=0;
+        if(phase11())a[FILTER+cell(b)]=0;
     }
     if(!inter()){if(lane==0)a[at]=0;return;}
     int n=int(span(b))*8;
@@ -402,7 +413,8 @@ void refine(uint id,uint lane){
     uint bestSad=bestCost>>6;
     uint step=src[Ac_Qlookup+qp()];
     bool fast=jevV2!=0 && (featureFlags&1048576)!=0;
-    bool cheap=phase10()?bestSad<uint(n*n)*step/512:phase9()?(bestSad<uint(n*n)*step/256):(bestSad<uint(n*n)*step/80);
+    // The motion field passes make up for an earlier stop.
+    bool cheap=phase11() && lowLatency()?bestSad<uint(n*n)*step/96:phase10()?bestSad<uint(n*n)*step/512:phase9()?(bestSad<uint(n*n)*step/256):(bestSad<uint(n*n)*step/80);
     // Only ambiguous matches need the learned gate. Trace records all
     // margins but applies exactly the production decision.
     bool certain=fast && bestSad>(phase9()?2u*step:5u*step);
@@ -469,6 +481,8 @@ void refine(uint id,uint lane){
         }
         return;
     }
+    // Phase 11 searches every other block. The motion field passes fill the rest.
+    if(phase11() && n==16 && ((b.x^b.y)&2)!=0)cheap=true;
     if(cheap && !teacher()){
         if(lane==0){
             ivec2 v0=(phase9() && fits(xy,n,seeds[k]))?seeds[k]:((seeds[k]+4)>>3)*8;
@@ -668,6 +682,7 @@ void refine(uint id,uint lane){
         atomicAdd(a[CTRL+21],sad);
         if(((v.x|v.y)&3)!=0)atomicAdd(a[CTRL+14],1);
     }
-    if(queueTest()==0 && advanced() && sad>uint(n*n)*4)intraProxy(b,id,lane,sad);
+    // Phase 11 decides this for 16x16 blocks after the motion field passes.
+    if(queueTest()==0 && advanced() && (!phase11() || n==8) && sad>uint(n*n)*4)intraProxy(b,id,lane,sad);
 }
 

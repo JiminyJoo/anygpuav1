@@ -1,0 +1,225 @@
+// Motion compensation, transform coding and closed-loop reconstruction of one
+// 32x32 region holding blocks of 8, 16 and 32 pixels. Planes are packed as
+// Y 32x32, U 16x16, V 16x16; lanes 0..31 own luma lines, 32..47 U, 48..63 V.
+const uint TX=STAGE==S_INTER?1u:0u;
+shared int tWork[TX*3072u+1u];                     // filtered pairs, later residual (0..) and levels (1536..)
+shared int tPred[TX*1536u+1u];
+shared uint tSize[TX*16u+1u],tOwner[TX*16u+1u],tMv[TX*16u+1u];
+// Per block and plane: last position + 1, bits, squared errors, coded flag.
+shared uint tEob[TX*48u+1u],tBits[TX*48u+1u],tErrPred[TX*48u+1u],tErrRec[TX*48u+1u],tCoded[TX*48u+1u];
+const uint T_LEV=1536u;
+
+uint regionOffset(uint pl){return pl==0u?0u:768u+256u*pl;}
+uint regionWidth(uint pl){return pl==0u?32u:16u;}
+// Plane, line and block layout of a lane.
+void laneLine(uint lane,out uint pl,out uint line){
+    pl=lane<32u?0u:lane<48u?1u:2u;
+    line=pl==0u?lane:(lane&15u);
+}
+uint blockOf(uint pl,uint x,uint y){uint s=pl==0u?3u:2u;return tOwner[(y>>s)*4u+(x>>s)];}
+uint planeOf(uint i){return i<1024u?0u:i<1280u?1u:2u;}
+
+shared uint tLive[TX*48u+1u],tAny;
+int midPair(uint p0,uint p1,uint p2,uint p3,uint p4,uint p5,int t[6]){
+    int s=int(p0&0xff00ffu)*t[0]+int(p1&0xff00ffu)*t[1]+int(p2&0xff00ffu)*t[2]+int(p3&0xff00ffu)*t[3]+
+        int(p4&0xff00ffu)*t[4]+int(p5&0xff00ffu)*t[5]+0x20002;
+    int lo=bitfieldExtract(s,0,16),hi=(s-lo)>>16;
+    return ((lo>>2)&0xffff)|((hi>>2)<<16);
+}
+// Transforms, quantizes and reconstructs the live blocks. Columns, rows, then
+// the inverse rows and columns; a line crosses several blocks.
+void codeResidual(int dq,uvec2 cell){
+    uint pl,line;
+    laneLine(gl_LocalInvocationID.x,pl,line);
+    uint w=regionWidth(pl),org=regionOffset(pl),unit=pl==0u?8u:4u,lg0=pl==0u?3u:2u;
+    for(uint at=0u,n;at<w;at+=n){
+        uint c=(at/unit)*4u+line/unit,lg=lg0+tSize[c],i=org+at*w+line;
+        n=unit<<tSize[c];
+        if(tLive[tOwner[c]*3u+pl]==0u)continue;
+        int s=int(lg)-1;
+        FORWARD(lg,tWork[i+k*w],tWork[i+k*w]=(dctLine[k]+((1<<s)>>1))>>s;)
+    }
+    barrier();
+    for(uint at=0u,n;at<w;at+=n){
+        uint c=(line/unit)*4u+at/unit,lg=lg0+tSize[c],b=tOwner[c]*3u+pl,i=org+line*w+at;
+        n=unit<<tSize[c];
+        if(tLive[b]==0u)continue;
+        uint y=line&(n-1u),bits=0u,last=0u;
+        FORWARD(lg,tWork[i+k],
+            int l=quantize(dctLine[k],dq,roundingZone(int(k),int(y),false));
+            tWork[T_LEV+i+k]=l;
+            if(l!=0){last=max(last,uint(scanIndex(int(k),int(y),int(n)))+1u);bits+=levelBits(l);}
+        )
+        if(last!=0u){atomicMax(tEob[b],last);atomicAdd(tBits[b],bits);}
+    }
+    barrier();
+    for(uint at=0u,n;at<w;at+=n){
+        uint c=(line/unit)*4u+at/unit,lg=lg0+tSize[c],i=org+line*w+at;
+        n=unit<<tSize[c];
+        if(tEob[tOwner[c]*3u+pl]==0u)continue;
+        int s=DCT_SHIFT[lg-2u].x;
+        INVERSE(lg,dequantize(tWork[T_LEV+i+k],dq,lg),tWork[i+k]=clamp((dctLine[k]+((1<<s)>>1))>>s,-32768,32767);)
+    }
+    barrier();
+    for(uint at=0u,n;at<w;at+=n){
+        uint c=(at/unit)*4u+line/unit,lg=lg0+tSize[c],b=tOwner[c]*3u+pl,i=org+at*w+line,err=0u;
+        n=unit<<tSize[c];
+        if(tEob[b]==0u)continue;
+        int s=DCT_SHIFT[lg-2u].y;
+        uvec2 o=cell*unit+uvec2(line,at);
+        INVERSE(lg,tWork[i+k*w],
+            int v=clamp(tPred[i+k*w]+((dctLine[k]+((1<<s)>>1))>>s),0,255);
+            int d=v-pixel(F_SRC,pl,o.x,o.y+k);
+            tWork[i+k*w]=v;err+=uint(d*d);
+        )
+        atomicAdd(tErrRec[b],err);
+    }
+    barrier();
+}
+
+void codeInter(){
+    uint lane=gl_LocalInvocationID.x;
+    uvec2 cell=gl_WorkGroupID.xy*4u;
+    if(cell.x>=CW || cell.y>=CH || !isInter())return;
+    int dq=int(a[CTRL+C_DQ]);
+    if(lane<16u){
+        uvec2 c=cell+uvec2(lane&3u,lane>>2);
+        bool in_=c.x<CW && c.y<CH;
+        uint s=in_?blkSize(a[BLK+cellIndex(c)]):0u;
+        tSize[lane]=s;
+        tOwner[lane]=(((lane>>2)>>s)<<s)*4u+(((lane&3u)>>s)<<s);
+        tMv[lane]=in_?a[MV+cellIndex(c)]:0u;
+    }
+    if(lane<48u){tEob[lane]=0u;tBits[lane]=0u;tErrPred[lane]=0u;tErrRec[lane]=0u;tCoded[lane]=0u;}
+    barrier();
+    // Horizontal filter: 16 luma cells x 13 rows, then 32 chroma cells x 9 rows.
+    // Pixels x and x + 2 share a multiplication; the results stay paired.
+    for(uint t=lane;t<496u;t+=GX){
+        bool luma=t<208u;
+        uint r=luma?t:t-208u,rows=luma?13u:9u,k=r/rows,row=r%rows,c=luma?k:k&15u,pl=luma?0u:1u+(k>>4);
+        int n=luma?8:4;
+        ivec2 v=unpackMv(tMv[c]),cc=ivec2(cell)+ivec2(c&3u,c>>2);
+        uint f=luma?uint(v.x&7)*2u:uint(v.x&15)+(tSize[c]==0u?16u:0u);
+        uvec4 q=fetchWords(pl,cc*n+(luma?v>>3:v>>4)+ivec2(-2,int(row)-2));
+        uint o=luma?t*4u:832u+r*2u;
+        if((luma?v.x&7:v.x&15)==0){
+            uint x=(q.x>>16)|(q.y<<16);
+            tWork[o]=int((x&0xff00ffu)<<4);tWork[o+1u]=int(((x>>8)&0xff00ffu)<<4);
+            if(luma){x=(q.y>>16)|(q.z<<16);tWork[o+2u]=int((x&0xff00ffu)<<4);tWork[o+3u]=int(((x>>8)&0xff00ffu)<<4);}
+            continue;
+        }
+        int t6[6];
+        for(uint i=0u;i<6u;i++)t6[i]=tap(f,i+1u);
+        uint p0=q.x,p1=(q.x>>8)|(q.y<<24),p2=(q.x>>16)|(q.y<<16),p3=(q.x>>24)|(q.y<<8),p4=q.y,p5=(q.y>>8)|(q.z<<24);
+        tWork[o]=midPair(p0,p1,p2,p3,p4,p5,t6);
+        tWork[o+1u]=midPair(p0>>8,p1>>8,p2>>8,p3>>8,p4>>8,p5>>8,t6);
+        if(luma){
+            p0=p4;p1=p5;p2=(q.y>>16)|(q.z<<16);p3=(q.y>>24)|(q.z<<8);p4=q.z;p5=(q.z>>8)|(q.w<<24);
+            tWork[o+2u]=midPair(p0,p1,p2,p3,p4,p5,t6);
+            tWork[o+3u]=midPair(p0>>8,p1>>8,p2>>8,p3>>8,p4>>8,p5>>8,t6);
+        }
+    }
+    barrier();
+    // Vertical filter, one pair of columns per task.
+    for(uint t=lane;t<128u;t+=GX){
+        bool luma=t<64u;
+        uint r=luma?t:t-64u,k=luma?r>>2:r>>1,h=luma?r&3u:r&1u,c=k&15u,pl=luma?0u:1u+(k>>4),n=luma?8u:4u,w=regionWidth(pl);
+        int vy=unpackMv(tMv[c]).y;
+        uint f=luma?uint(vy&7)*2u:uint(vy&15)+(tSize[c]==0u?16u:0u);
+        uint from=luma?k*52u+h:832u+k*18u+h,step_=n/2u;
+        uint o=regionOffset(pl)+((c>>2)*w+(c&3u))*n+(h&1u)+(h&2u)*2u;
+        ivec2 col[13];
+        for(uint i=0u;i<n+5u;i++){int x=tWork[from+i*step_];col[i]=ivec2(bitfieldExtract(x,0,16),x>>16);}
+        if((luma?vy&7:vy&15)==0)for(uint y=0u;y<n;y++){
+            ivec2 p=clamp((col[y+2u]*64+512)>>10,0,255);
+            tPred[o+y*w]=p.x;tPred[o+y*w+2u]=p.y;
+        }else{
+            int t6[6];
+            for(uint i=0u;i<6u;i++)t6[i]=tap(f,i+1u);
+            for(uint y=0u;y<n;y++){
+                ivec2 p=col[y]*t6[0]+col[y+1u]*t6[1]+col[y+2u]*t6[2]+col[y+3u]*t6[3]+col[y+4u]*t6[4]+col[y+5u]*t6[5];
+                p=clamp((p+512)>>10,0,255);
+                tPred[o+y*w]=p.x;tPred[o+y*w+2u]=p.y;
+            }
+        }
+    }
+    barrier();
+    for(uint t=lane;t<384u;t+=GX){
+        uint i=t*4u,pl=planeOf(i),r=i-regionOffset(pl),w=regionWidth(pl),x=r%w,y=r/w,err=0u;
+        uvec2 o=cell*(pl==0u?8u:4u);
+        uint word=a[pixelWord(F_SRC,pl,o.x+x,o.y+y)];
+        for(uint k=0u;k<4u;k++){
+            int d=int((word>>(8u*k))&255u)-tPred[i+k];
+            tWork[i+k]=d;err+=uint(d*d);
+        }
+        if(err!=0u)atomicAdd(tErrPred[blockOf(pl,x,y)*3u+pl],err);
+    }
+    barrier();
+    // A residual below the price of a few bits is not worth transforming.
+    uint least=mulShift8(uint(dq),uint(dq))>>4;
+    if(lane==0u)tAny=0u;
+    barrier();
+    if(lane<48u){
+        tLive[lane]=tErrPred[lane]>least?1u:0u;
+        if(tLive[lane]!=0u)atomicOr(tAny,1u);
+    }
+    barrier();
+    if(tAny!=0u)codeResidual(dq,cell);
+    // Keep a plane's residual only if it pays for its bits.
+    if(lane<48u && tEob[lane]!=0u){
+        uint bits=(tBits[lane]+tEob[lane]*2u+32u)>>3;
+        tCoded[lane]=tErrRec[lane]+mulShift8(lambdaSSE(dq,16u),bits)<tErrPred[lane]?1u:0u;
+    }
+    barrier();
+    for(uint t=lane;t<384u;t+=GX){
+        uint i=t*4u,q=planeOf(i),r=i-regionOffset(q),x=r%regionWidth(q),y=r/regionWidth(q),word=0u;
+        uvec2 o=cell*(q==0u?8u:4u)+uvec2(x,y);
+        bool coded=tCoded[blockOf(q,x,y)*3u+q]!=0u;
+        for(uint k=0u;k<4u;k++)word|=uint(coded?tWork[i+k]:tPred[i+k])<<(8u*k);
+        a[pixelWord(F_REC,q,o.x,o.y)]=word;
+        if(coded){
+            uint l=levelWord(q,o.x,o.y);
+            a[l]=packLevels(tWork[T_LEV+i],tWork[T_LEV+i+1u]);
+            a[l+1u]=packLevels(tWork[T_LEV+i+2u],tWork[T_LEV+i+3u]);
+        }
+    }
+    if(lane<16u){
+        uvec2 c=cell+uvec2(lane&3u,lane>>2);
+        if(c.x<CW && c.y<CH){
+            uint b=tOwner[lane]*3u,word=0u;
+            if(tCoded[b]!=0u){
+                int dc=tWork[T_LEV+(tOwner[lane]>>2)*256u+(tOwner[lane]&3u)*8u];
+                word|=tEob[b]|(dc>0?1u<<30:dc<0?2u<<30:0u);
+            }
+            if(tCoded[b+1u]!=0u)word|=tEob[b+1u]<<11;
+            if(tCoded[b+2u]!=0u)word|=tEob[b+2u]<<20;
+            a[EOB+cellIndex(c)]=word;
+            a[BLK+cellIndex(c)]=tSize[lane]|BLK_INTER|(word==0u?BLK_SKIP:0u);
+        }
+    }
+}
+// Joins four skipped siblings with one vector: 16 -> 32 -> 64. Blocks of 8x8
+// stay apart because their chroma uses the short interpolation filter.
+shared uint kBlk[STAGE==S_SKIPMERGE?64u:1u],kMv[STAGE==S_SKIPMERGE?64u:1u];
+void mergeSkipped(){
+    uint lane=gl_LocalInvocationID.x;
+    uvec2 cell=gl_WorkGroupID.xy*8u,c=cell+uvec2(lane&7u,lane>>3);
+    bool in_=c.x<CW && c.y<CH;
+    if(!isInter())return;
+    kBlk[lane]=in_?a[BLK+cellIndex(c)]:0u;
+    kMv[lane]=in_?a[MV+cellIndex(c)]:0u;
+    barrier();
+    for(uint s=1u;s<3u;s++){
+        uint side=1u<<s,wide=side*2u,o=((lane>>3)/wide*wide)*8u+(lane&7u)/wide*wide;
+        uint b=kBlk[o],v=kMv[o];
+        bool same=(b&BLK_SKIP)!=0u && blkSize(b)==s;
+        for(uint k=1u;k<4u;k++){
+            uint q=o+(k>>1)*side*8u+(k&1u)*side;
+            same=same && kBlk[q]==b && kMv[q]==v;
+        }
+        barrier();
+        if(same)kBlk[lane]=b+1u;
+        barrier();
+    }
+    if(in_)a[BLK+cellIndex(c)]=kBlk[lane];
+}

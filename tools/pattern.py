@@ -62,6 +62,34 @@ def motion(path,width,height,frames,depth,seed=9007):
             v=139+15*np.cos((y[::2,:]-3*t)/7)+0*x[:,::2]
             for plane in (u,v):f.write(np.rint(plane*scale).astype(dtype).tobytes())
 
+def zoom(path,width,height,frames,seed=4211):
+    """Headerless I420: rotating zoom into a multi-octave texture, sprites crossing in front, a light sweep and a fade."""
+    rng=np.random.default_rng(seed); n=1024
+    tex=np.zeros((n,n))
+    for o in range(3,10):
+        g=rng.normal(0,1,(1<<o,1<<o)); k=n>>o
+        yy,xx=np.mgrid[:n,:n]/k; i=yy.astype(int); j=xx.astype(int); fy=yy-i; fx=xx-j; m=(1<<o)-1
+        fy=fy*fy*(3-2*fy); fx=fx*fx*(3-2*fx)
+        tex+=(1<<(9-o))**.8*((g[i&m,j&m]*(1-fx)+g[i&m,(j+1)&m]*fx)*(1-fy)+(g[(i+1)&m,j&m]*(1-fx)+g[(i+1)&m,(j+1)&m]*fx)*fy)
+    tex=(tex-tex.mean())/tex.std()
+    tex=np.clip(118+34*tex,16,235); tex[::64,:]=40; tex[:,::64]=205
+    y,x=np.mgrid[:height,:width].astype(np.float32); y-=height/2; x-=width/2
+    sprites=[(rng.uniform(0,width),rng.uniform(0,height),rng.uniform(-9,9),rng.uniform(-6,6),int(rng.integers(20,70)),int(rng.integers(40,220))) for _ in range(9)]
+    with open(path,'wb') as f:
+        for t in range(frames):
+            s=1/(1+.006*t); a=.0035*t; c,q=np.cos(a)*s,np.sin(a)*s
+            u=c*x-q*y+300+1.7*t; v=q*x+c*y+500+.6*t
+            i=np.floor(v).astype(int); j=np.floor(u).astype(int); fy=v-i; fx=u-j; m=n-1
+            p=(tex[i&m,j&m]*(1-fx)+tex[i&m,(j+1)&m]*fx)*(1-fy)+(tex[(i+1)&m,j&m]*(1-fx)+tex[(i+1)&m,(j+1)&m]*fx)*fy
+            p*=1+.18*np.sin((x+y)/260-t/11)
+            if t>=frames*3//4:p=16+(p-16)*(1-.6*(t-frames*3//4)/(frames/4))
+            cb=128+18*np.sin(u/90); cr=128+16*np.cos(v/70)
+            for px,py,vx,vy,r,l in sprites:
+                X=(px+vx*t)%width-width/2; Y=(py+vy*t)%height-height/2; d=(x-X)**2+(y-Y)**2<r*r
+                p[d]=l+18*np.sin((x[d]-X)/3); cb[d]=70+l/3; cr[d]=190-l/3
+            f.write(np.rint(p).clip(16,235).astype('u1').tobytes())
+            for z in (cb,cr): f.write(np.rint((z[::2,::2]+z[1::2,::2]+z[::2,1::2]+z[1::2,1::2])/4).clip(16,240).astype('u1').tobytes())
+
 if __name__=='__main__':
     import argparse
     parser=argparse.ArgumentParser()

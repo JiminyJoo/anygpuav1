@@ -255,6 +255,7 @@ void splitRefine(uint id,uint lane){
         a[MV+at]=childMV[choice[i]];
         a[INTRA+at]=0;a[ROUTE+at]=1;
         if(goldenEnable!=0)a[REF_ID+at]=t==2?1:(t==0 || t>=7)?parentRef:0;
+        if(phase11() && i!=0)a[FILTER+at]=a[FILTER+idx];
     }
     a[CHILD_JOBS+atomicAdd(a[CHILD_INDIRECT],1)]=jobID;
 }

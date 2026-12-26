@@ -214,3 +214,4 @@ incompatible code was copied):
 - [jyohukuchan/rdna2-av1-gpu-encoding-postmortem](https://github.com/jyohukuchan/rdna2-av1-gpu-encoding-postmortem) — Postmortem on GPU synchronization bottlenecks in AV1 encoding
 - [DeadFrostt/MetalAV1](https://github.com/DeadFrostt/MetalAV1) — GPU motion estimation reference
 - [Netflix/vmaf](https://github.com/Netflix/vmaf) & [videolan/dav1d](https://code.videolan.org/videolan/dav1d) — Quality & conformance verification tools
+- [videolan/dav2d](https://code.videolan.org/videolan/dav2d) (BSD 2-Clause) & [AOMediaCodec/SVT-AV2](https://github.com/AOMediaCodec/SVT-AV2) (BSD 3-Clause Clear + AOM Patent License 1.0) — AV2 v1.0 conformance decoding & normative table references; see full AV2 notices and license texts in [docs/solo-av2-notices.md](docs/solo-av2-notices.md).

@@ -19,10 +19,14 @@ layout(constant_id=7) const uint jevV2=0;
 layout(constant_id=8) const uint rangeCoop=0;
 // The whole feature mask, so that unused phases fold away per pipeline.
 layout(constant_id=9) const uint featureFlags=0;
+// Bits 32 to 63 of the 64-bit mask. They never reach the push constants.
+layout(constant_id=10) const uint featureFlags2=0;
 bool perceptual(){return (jevV2&2)!=0;}
 layout(constant_id=2) const uint cacheCDF=0;
 layout(set=0,binding=0,std430) buffer Transport { uint h[]; };
 layout(set=0,binding=1,std430) buffer Device { uint a[]; };
+// The same memory for data that one group writes and reads back.
+layout(set=0,binding=1,std430) coherent buffer SharedDevice { uint shared_a[]; };
 layout(set=0,binding=2,std430) readonly buffer InputData { uint src[]; };
 layout(push_constant) uniform Args { uint w,height,frame,count,stage,q,limit,trace,gop,lanes,zone,flags,kbps; } p;
 const uint SRC=32768,OUT=840000,RECON=1500000;
@@ -50,8 +54,10 @@ const uint SPLIT_JOBS=PARENT+CELLS,CHILD_JOBS=SPLIT_JOBS+8192,WIDE_JOBS=CHILD_JO
 const uint CONSENSUS=WIDE_JOBS+2048,TRACE_BASE=2300000;
 // Second vectors and transform types occupy the unused tail of the device arena.
 // Phase 10 frame-local values: tile size field width, inherited CDF tile.
-const uint TILE_FIELD=CTRL+50,CDF_TILE=CTRL+51;
+const uint TILE_FIELD=CTRL+50,CDF_TILE=CTRL+51,HEAVY_INDIRECT=CTRL+52,KEY_FLOOR=CTRL+55;
 const uint MV2=CONSENSUS+8704,PRED2=MV2+CELLS,TX_TYPE=PRED2+CELLS;
+// Phase 11 never codes compound blocks, so their vector slots are free.
+const uint FILTER=MV2;
 bool jev(){return (featureFlags&7864320)!=0;}
 bool adaptive(){return (featureFlags&3145728)!=0;}
 bool guarded(){return (featureFlags&2097152)!=0;}
@@ -80,13 +86,21 @@ uint logFeature(uint x){return uint(findMSB(x+1))*16;}
 bool coded32(){return (featureFlags&131072)!=0;}
 bool split8(){return (featureFlags&262144)!=0;}
 bool routed(){return coded32() || split8();}
-bool wideTx(){return stageID==17 || stageID==19;}
+const bool wideStage=stageID==17 || stageID==19;
+bool wideTx(){return wideStage;}
+// Phase 11 codes the intra blocks of P-frames in one pass per tile.
+bool tilePass(){return stageID==22;}
+const bool intraOnly=stageID==0 || stageID==19 || stageID==22;
+bool intraStage(){return intraOnly;}
 bool refreshGolden(){return goldenEnable!=0 && (p.frame%p.gop)%16==0;}
 uint refId(uint idx){return goldenEnable!=0?a[REF_ID+idx]:0;}
 bool balanced(){return (featureFlags&16384)!=0;}
 bool qualityPlus(){return (featureFlags&(1u<<29))!=0;}
 bool phase9(){return (featureFlags&(1u<<30))!=0;}
 bool phase10(){return (featureFlags&(1u<<31))!=0;}
+bool phase11(){return (featureFlags2&1u)!=0;}
+// Small GPUs encode these sizes in real time, so Phase 11 omits its costliest tools.
+bool lowLatency(){return p.height<=720;}
 bool aq(){return perceptual() || (featureFlags&32768)!=0;}
 bool advanced(){return (featureFlags&4096)!=0;}
 bool qualityMode(){return (featureFlags&8192)!=0 && p.kbps!=0;}
@@ -148,6 +162,7 @@ ivec2 unpackMV(uint v){return ivec2(int(v<<16)>>16,int(v)>>16);}
 #include "solo_v2_me.glsl"
 #include "solo_v2_route.glsl"
 #include "solo_v2_tx.glsl"
+#include "solo_v2_motion.glsl"
 uint base,low,rng,len;
 int cnt;
 // Keep a big-endian partial word in a register. A ninth bit carries
@@ -176,15 +191,18 @@ void emit(uint v){
 }
 
 uint tape,head,usedSymbols,capacity;
+// Position in shared memory while heavyBlock() prepares plane headers.
+uint stash=~0u;
+shared uint heads[stageID==2?48:1];
 void token(uint word){
+    if(phase11() && stash!=~0u){heads[stash+usedSymbols++]=word;return;}
     if(usedSymbols<capacity){
         uint j=usedSymbols++;
         a[(j<8?head:tape)+j]=word;
     }
     else atomicOr(a[STATUS],16);
 }
-void normalizeRange(){
-    int shift=15-findMSB(rng);
+void shiftLow(int shift){
     if(cnt+shift>=0){
         cnt+=16;
         if(cnt+shift>=24){
@@ -192,7 +210,12 @@ void normalizeRange(){
         }
         emit(low>>cnt);low&=(1u<<cnt)-1;cnt-=24;
     }
-    low<<=shift;rng<<=shift;cnt+=shift;
+    low<<=shift;cnt+=shift;
+}
+void normalizeRange(){
+    int shift=15-findMSB(rng);
+    shiftLow(shift);
+    rng<<=shift;
 }
 void consume(uint word){
     uint fl=(word&1023)<<6,fh=((word>>10)&1023)<<6,tail=word>>20;
@@ -369,7 +392,8 @@ void header(uint lane){
             if(carry())bits(loadPrevious()?0:7,3);
             bits(refreshGolden()?3:1,8);
             bits(goldenEnable!=0?1u<<9:0,21); // fourth three-bit index is GOLDEN
-            bits(tapFilter==0?6:0,6); // render size, precision, fixed filter, motion mode
+            if(phase11())bits(2,4); // a switchable filter has no frame filter field
+            else bits(tapFilter==0?6:0,6); // render size, precision, fixed filter, motion mode
         }else{
         bits(0,3);bits(1,1);bits(1,1);bits(0,2); // shown key, frozen probabilities
         }
@@ -449,6 +473,11 @@ void main(){
             if(!perceptual() && id%16==0)h[2630000+10*(id/16)+9]=0;
         }
         refine(tileID,lane);
+    }else if(stageID==20){
+        if((p.stage&1)!=0)decide(tileID,lane);
+        else propagate(tileID,lane);
+    }else if(tilePass()){
+        tileIntra(tileID,lane);
     }else if(stageID==21){
         if(id<p.w/16*(p.height/16))restoreTeacher(id);
     }else if(stageID==9){
@@ -463,6 +492,7 @@ void main(){
         if(p.stage==0)classify(tileID,lane);
         else if(inter() && id<syntaxJobs())findStack(syntaxJob(id));
     }else if(stageID==2){
+        if(phase11() && (p.stage&1)!=0){heavyBlock(tileID,lane);return;}
         if(id<syntaxJobs())syntaxBlock(syntaxJob(id));
         if(cacheCDF==0 && adapt())
             for(uint j=id;j<p.count*InitSize;j+=((syntaxJobs()+63)/64)*64)

@@ -75,7 +75,8 @@ obs_properties_t *solo_obs_get_properties(void *) {
 
     obs_property_t *preset = obs_properties_add_list(
         p, "preset", "Preset", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
-    obs_property_list_add_string(preset, "Quality (Phase 10 - Recommended)", "quality");
+    obs_property_list_add_string(preset, "Quality (Phase 11 - Recommended)", "quality");
+    obs_property_list_add_string(preset, "Phase 10", "10");
     obs_property_list_add_string(preset, "Phase 9", "9");
     obs_property_list_add_string(preset, "High (Phase 8B)", "8b");
     obs_property_list_add_string(preset, "Balanced (Phase 8A - Faster / iGPU)", "balanced");
@@ -138,7 +139,7 @@ void *solo_obs_create(obs_data_t *s, obs_encoder_t *e) {
     cfg.fps_den = fps_den;
 
     const char *preset_str = obs_data_get_string(s, "preset");
-    uint32_t pflags = solo_preset_flags(preset_str);
+    uint64_t pflags = solo_preset_flags(preset_str);
     cfg.flags = pflags ? pflags : SOLO_FLAGS_QUALITY;
 
     const char *rc = obs_data_get_string(s, "rate_control");

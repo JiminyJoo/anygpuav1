@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     uint32_t n = (uint32_t)strtoul(argv[5], NULL, 10);
     uint32_t dev = argc >= 7 ? (uint32_t)strtoul(argv[6], NULL, 10) : 0;
     uint32_t kbps = argc >= 8 ? (uint32_t)strtoul(argv[7], NULL, 10) : 8000;
-    uint32_t flags = argc >= 9 ? (uint32_t)strtoul(argv[8], NULL, 10) : SOLO_FLAGS_QUALITY;
+    uint64_t flags = argc >= 9 ? strtoull(argv[8], NULL, 10) : SOLO_FLAGS_QUALITY;
 
     SoloDeviceInfo devs[8];
     uint32_t ndev = solo_list_devices(devs, 8);

@@ -107,13 +107,16 @@ struct Solo{
     SoloAccel accel;bool useDot=false;
     U rangeCoop=0,subgroupSize=0;
     VkDescriptorPool dp{};VkDescriptorSetLayout dl{};
-    VkPipelineLayout pl{};VkPipeline pipes[22]{};VkShaderModule module{};
+    VkPipelineLayout pl{};VkPipeline pipes[23]{};VkShaderModule module{};
     VkQueryPool queries{};
     double tickMs=0,stageMs[10]{},filterMs[3]{},partMs[5]{};
     // SOLO_PROFILE=2 also isolates the passes inside "dct" with barriers.
     bool detail=false;
     uint64_t mask=0;
-    U lanes=1,flags=0,kbps=0,txRatio=6;
+    // The shader sees the low word as push and specialization constants and the
+    // high word (Phase 11 onwards) only as a specialization constant.
+    U lanes=1,flags=0,flagsHigh=0,kbps=0,txRatio=6;
+    uint64_t flagMask()const{return uint64_t(flagsHigh)<<32|flags;}
     bool directInput=false;
     // Match the 512 tile regions, two I420 references and control
     // lists in solo.comp. Offsets and lengths below are uint32 words.
@@ -154,8 +157,9 @@ struct Solo{
     uint64_t loadedHash=0;
     void openCache(const VkPhysicalDeviceProperties& props,const std::vector<U>& shader){
         char name[160];
-        std::snprintf(name,sizeof name,"solo-%04x-%04x-%016llx-%u.cache",props.vendorID,props.deviceID,
-                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)),flags);
+        std::snprintf(name,sizeof name,"solo-%04x-%04x-%016llx-%llu.cache",props.vendorID,props.deviceID,
+                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)),
+                      static_cast<unsigned long long>(flagMask()));
         cachePath=(assetDir/name).string();
         std::ifstream f(cachePath,std::ios::binary|std::ios::ate);
         auto size=f.tellg();
@@ -215,10 +219,8 @@ struct Solo{
         need(family<count,"compute queue");
         std::fprintf(stderr,"queue_family=%u queue_type=%s\n",family,(list[family].queueFlags&VK_QUEUE_GRAPHICS_BIT)?"graphics":"compute");
         if(const char *arg=std::getenv("SOLO_FLAGS")){
-            // Bit 31 is a feature flag: parse unsigned and reject overflow.
             const unsigned long long value=std::stoull(arg);
-            need(value<=UINT32_MAX,"SOLO_FLAGS is a 32-bit mask");
-            flags=U(value);
+            flags=U(value);flagsHigh=U(value>>32);
         }
         if(const char *arg=std::getenv("SOLO_KBPS"))kbps=std::stoul(arg);
         need(!(flags&65536) || (flags&2048),"GOLDEN requires filtered reference output");
@@ -228,6 +230,7 @@ struct Solo{
         need(!(flags&(1u<<29)) || (flags&(1u<<25)), "Phase 8B requires Jev v2");
         need(!(flags&(1u<<30)) || (flags&(1u<<29)), "Phase 9 requires Phase 8B");
         need(!(flags&(1u<<31)) || flags==4061626279u, "Phase 10 requires the exact Phase 9 base");
+        need(!flagsHigh || (flagsHigh==1 && flags==4061626279u), "Phase 11 requires the exact Phase 10 base");
         need(!(flags&(1u<<27)) || !(flags&16777216), "choose one TX set");
         if((flags&16777216) && !(flags>>25)){
             if(const char *arg=std::getenv("SOLO_TX_RATIO"))txRatio=std::stoul(arg);
@@ -246,11 +249,13 @@ struct Solo{
         }
         subgroupSize=sub.subgroupSize;
         // The pipelined range stage runs four subgroups: coder, two CDF
-        // adapters and the tape fetcher. Workgroup = 4 x the reported size;
+        // adapters and the tape fetcher, plus the range follower in Phase 11.
+        // Workgroup = that many times the reported size;
         // the shader follows the compiled subgroups and falls back itself.
+        const U rangeRoles=(flagsHigh&1)?5:4;
         const bool coopOk=(flags&1024) && lanes==1 && subgroupSize>=16 && subgroupSize<=64 &&
             (sub.supportedStages&VK_SHADER_STAGE_COMPUTE_BIT) && (sub.supportedOperations&VK_SUBGROUP_FEATURE_BASIC_BIT) &&
-            4*subgroupSize<=props.limits.maxComputeWorkGroupSize[0] && 4*subgroupSize<=props.limits.maxComputeWorkGroupInvocations;
+            rangeRoles*subgroupSize<=props.limits.maxComputeWorkGroupSize[0] && rangeRoles*subgroupSize<=props.limits.maxComputeWorkGroupInvocations;
         bool coop=coopOk && props.deviceType!=VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         if(const char* arg=std::getenv("SOLO_RANGE_COOP")){
             need(!std::strcmp(arg,"0") || !std::strcmp(arg,"1"),"SOLO_RANGE_COOP must be 0 or 1");
@@ -413,7 +418,7 @@ struct Solo{
         cp.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;cp.stage.module=module;cp.stage.pName="main";
         // Specialize per stage so that the entropy coder's register pressure
         // does not constrain transform and motion workgroups on small GPUs.
-        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)},{9,9*sizeof(U),sizeof(U)}};
+        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)},{9,9*sizeof(U),sizeof(U)},{10,10*sizeof(U),sizeof(U)}};
         // Generator appends the packed bank size for LDS specialization.
         U bankWords=(flags&1024)?tbl.back():0;
         need(!(flags&1024) || (bankWords>0 && bankWords<=2048),"invalid CDF size");
@@ -425,18 +430,18 @@ struct Solo{
         U txGroup=64;
         if(const char* arg=std::getenv("SOLO_TX_GROUP"))txGroup=std::stoul(arg);
         need(txGroup==32 || txGroup==64,"transform group");
-        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop,flags};
-        VkSpecializationInfo spec{(flags&1024)?10u:3u,fields,(flags&1024)?sizeof values:3*sizeof(U),values};
+        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop,flags,flagsHigh};
+        VkSpecializationInfo spec{(flags&1024)?11u:3u,fields,(flags&1024)?sizeof values:3*sizeof(U),values};
         cp.stage.pSpecializationInfo=&spec;
-        for(U i=0;i<((flags&1024)?22u:10u);i++){
+        for(U i=0;i<((flags&1024)?23u:10u);i++){
             if(i>=10 && i<=12 && !(flags&2048))continue;
-            if(i==20)continue;
+            if((i==20 || i==22) && !(flagsHigh&1))continue;
             if(i==21 && !(flags&4194304))continue;
             if(i==15 && !(flags&393216))continue;
             if((i==16 || i==18) && !(flags&262144))continue;
             if((i==17 || i==19) && !(flags&131072))continue;
             values[0]=i;
-            values[3]=i==3?(rangeCoop?4*rangeCoop:std::max(rangeGroup,lanes)):i==12?(subgroupSize>=64u?64u:32u):(i==0 || i==13 || i==14 || i==18)?txGroup:64u;
+            values[3]=i==3?(rangeCoop?rangeRoles*rangeCoop:std::max(rangeGroup,lanes)):i==12?(subgroupSize>=64u?64u:32u):(i==0 || i==13 || i==14 || i==18)?txGroup:64u;
             check(vkCreateComputePipelines(dev,cache,1,&cp,nullptr,&pipes[i]));
         }
         saveCache();
@@ -512,7 +517,9 @@ struct Solo{
                 // Keyframe DC needs reconstructed left/top, in tile-local diagonals.
                 bool key=frame%gop==0;
                 U diagonals=(height%16?8:4)*tw+th*4-1;
-                U passes=i==0 && key?diagonals:intraP?1+diagonals:i==1?2:1;
+                // Phase 11 codes the intra blocks of a tile in one group.
+                const bool tileIntra=i==0 && !key && (flagsHigh&1);
+                U passes=tileIntra?2:i==0 && key?diagonals:intraP?1+diagonals:i==1?2:1;
                 for(U pass=0;pass<passes;pass++){
                     if(pass){b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);}
@@ -528,12 +535,26 @@ struct Solo{
                         vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,14+k);
                     };
                     if(!pass)mark(0);
+                    auto publish=[&](){
+                        b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                        vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&b,0,nullptr,0,nullptr);
+                    };
                     if(i==0 && !pass && (wide || (flags&262144))){
-                        auto publish=[&](){
-                            b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-                            vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&b,0,nullptr,0,nullptr);
-                        };
+                        if(!key && (flagsHigh&1) && height>=16){
+                            // Motion field: each colour of the checkerboard twice, up to 720
+                            // rows once, then the filter and intra decision. See solo_v2_motion.glsl.
+                            vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[20]);
+                            for(const U step:{4u,6u,0u,2u,1u}){
+                                if(height<=720 && (step&5)==0)continue;
+                                args[4]=step;
+                                vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                                vkCmdDispatch(cmd,step==1?w/16*(height/16):(w/32*(height/16)+1)/2,1,1);
+                                publish();
+                            }
+                            args[4]=0;
+                            vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                        }
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[15]);
                         vkCmdDispatch(cmd,w/32*((height+31)/32),1,1);
                         publish();
@@ -590,6 +611,9 @@ struct Solo{
                         }
                         mark(5);
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[0]);
+                    }else if(tileIntra){
+                        vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[22]);
+                        vkCmdDispatch(cmd,count,1,1);
                     }else if(intraP && pass){
                         // Mirror LISTS + 48 * 768 in solo_v2.comp.
                         constexpr U cells=32768,plane=1920*1088*3/8;
@@ -599,6 +623,20 @@ struct Solo{
                         vkCmdDispatchIndirect(cmd,buf[1],4*(commands+3*(pass-1)));
                     }else vkCmdDispatch(cmd,groups[i],1,1);
                 }
+                // Phase 11: blocks with many coefficients take a group each.
+                auto heavy=[&](){
+                    args[4]=1;
+                    b.dstAccessMask|=VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                    vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,0,1,&b,0,nullptr,0,nullptr);
+                    b.dstAccessMask&=~VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                    vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                    vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[2]);
+                    vkCmdDispatchIndirect(cmd,buf[1],4*(ctrlV2+52));
+                    args[4]=0;
+                    vkCmdPushConstants(cmd,pl,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof args,args);
+                };
+                if(i==2 && queries && (flagsHigh&1))heavy();
                 // After classification, filtering only touches the reference planes.
                 // Deblock next to syntax, then run CDEF alongside the serial
                 // range lanes: the barrier before the range stage covers both.
@@ -607,7 +645,8 @@ struct Solo{
                     const U first=queries || i==2?10:12,last=queries || i==3?12:11;
                     for(U filter=first;filter<=last;filter++){
                         if(queries)vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,filter+1);
-                        if(queries || filter==11)vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        if(!queries && filter==11 && (flagsHigh&1))heavy();
+                        else if(queries || filter==11)vkCmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&b,0,nullptr,0,nullptr);
                         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,pipes[filter]);
                         if(filter==12)vkCmdDispatch(cmd,w/8*(height/8),1,1);
@@ -810,7 +849,7 @@ static void runEncode(int argc,char **argv,Solo& gpu){
             if(trace && ((gpu.flags>>19)&15) && i%gop)
                 need(bool(route.write((char*)(host+2300000),w/16*(h/16)*40*4)),"Jev trace write");
             for(U k=20;k<28;k++)timing<<","<<((gpu.flags&1024)?host[Solo::STAT+k]:0u);
-            timing<<","<<gpu.flags<<","<<gpu.kbps;
+            timing<<","<<gpu.flagMask()<<","<<gpu.kbps;
             if(gpu.detail)for(double ms:gpu.partMs)timing<<","<<ms;
             timing<<"\n";
             if(trace && !(gpu.flags&1024) && (gpu.flags&24) && i%gop)need(bool(route.write((char*)(host+Solo::STAT+64),w/64*((h+63)/64)*24)),"route write");

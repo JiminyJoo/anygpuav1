@@ -233,7 +233,7 @@ struct SoloEncoder {
     VkDescriptorSetLayout dl{};
     VkDescriptorSet ds{};
     VkPipelineLayout pl{};
-    VkPipeline pipes[22]{};
+    VkPipeline pipes[23]{};
     VkShaderModule module{};
     VkFence fence{};
     VkPipelineCache cache{};
@@ -252,7 +252,8 @@ struct SoloEncoder {
     U gop = 120;
     U zone = 48;
     U lanes = 1;
-    U flags = SOLO_FLAGS_QUALITY;
+    U flags = U(SOLO_FLAGS_QUALITY & UINT32_MAX);
+    U flagsHigh = U(SOLO_FLAGS_QUALITY >> 32); // bits 32 to 63, Phase 11 onwards
     SoloAccel accel;
     bool useDot = false;
     const char *accelText = "dp4a=0 coopmat=0";
@@ -313,10 +314,10 @@ struct SoloEncoder {
 
     void openCache(const VkPhysicalDeviceProperties &props, const std::vector<U> &shader) {
         char name[160];
-        std::snprintf(name, sizeof(name), "solo-%04x-%04x-%016llx-%u.cache",
+        std::snprintf(name, sizeof(name), "solo-%04x-%04x-%016llx-%llu.cache",
                       props.vendorID, props.deviceID,
                       static_cast<unsigned long long>(fingerprint(shader.data(), shader.size() * 4)),
-                      flags);
+                      static_cast<unsigned long long>(uint64_t(flagsHigh) << 32 | flags));
 
         // Try assetDir first; fall back to OS temp directory when installed under Program Files.
         std::error_code ec;
@@ -400,7 +401,9 @@ struct SoloEncoder {
         qindex = cfg.qindex ? cfg.qindex : 160u;
         gop = cfg.gop ? cfg.gop : 120u;
         zone = cfg.deadzone ? cfg.deadzone : 48u;
-        flags = (cfg.flags == SOLO_FLAGS_DEFAULT) ? SOLO_FLAGS_QUALITY : cfg.flags;
+        const uint64_t mask = (cfg.flags == SOLO_FLAGS_DEFAULT || cfg.flags == UINT32_MAX) ? SOLO_FLAGS_QUALITY : cfg.flags;
+        flags = U(mask);
+        flagsHigh = U(mask >> 32);
         userKbps = cfg.kbps;
         effKbps = solo_effective_kbps(userKbps, fpsNum, fpsDen);
 
@@ -423,6 +426,7 @@ struct SoloEncoder {
         need(!(flags & (1u << 29)) || (flags & (1u << 25)), "Phase 8B requires Jev v2");
         need(!(flags & (1u << 30)) || (flags & (1u << 29)), "Phase 9 requires Phase 8B");
         need(!(flags & (1u << 31)) || flags == SOLO_FLAGS_PHASE10, "Phase 10 requires the exact Phase 9 base");
+        need(!flagsHigh || mask == SOLO_FLAGS_PHASE11, "Phase 11 requires the exact Phase 10 base");
         need(!(flags & (1u << 27)) || !(flags & 16777216u), "choose one TX set");
         U jev = (flags >> 19) & 15u;
         need(!jev || ((jev == 1 || jev == 2 || jev == 4 || jev == 8) &&
@@ -494,11 +498,13 @@ struct SoloEncoder {
             vkGetPhysicalDeviceProperties2(gpu, &p2);
         }
         subgroupSize = sub.subgroupSize;
+        // Coder, two CDF adapters and tape fetcher, plus the range follower in Phase 11.
+        const U rangeRoles = (flagsHigh & 1u) ? 5u : 4u;
         const bool coopOk = (flags & 1024u) && lanes == 1u && subgroupSize >= 16u && subgroupSize <= 64u &&
                             (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                             (sub.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) &&
-                            4u * subgroupSize <= props.limits.maxComputeWorkGroupSize[0] &&
-                            4u * subgroupSize <= props.limits.maxComputeWorkGroupInvocations;
+                            rangeRoles * subgroupSize <= props.limits.maxComputeWorkGroupSize[0] &&
+                            rangeRoles * subgroupSize <= props.limits.maxComputeWorkGroupInvocations;
         bool coop = coopOk && props.deviceType != VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
         if (cfg.range_coop == SOLO_RANGE_COOP_OFF)
             coop = false;
@@ -726,7 +732,7 @@ struct SoloEncoder {
             {0, 0, sizeof(U)},       {1, sizeof(U), sizeof(U)},     {2, 2 * sizeof(U), sizeof(U)},
             {3, 3 * sizeof(U), sizeof(U)}, {4, 4 * sizeof(U), sizeof(U)}, {5, 5 * sizeof(U), sizeof(U)},
             {6, 6 * sizeof(U), sizeof(U)}, {7, 7 * sizeof(U), sizeof(U)}, {8, 8 * sizeof(U), sizeof(U)},
-            {9, 9 * sizeof(U), sizeof(U)}
+            {9, 9 * sizeof(U), sizeof(U)}, {10, 10 * sizeof(U), sizeof(U)}
         };
         U bankWords = v2 ? tbl.back() : 0u;
         need(!v2 || (bankWords > 0 && bankWords <= 2048u), "invalid CDF table size");
@@ -734,14 +740,14 @@ struct SoloEncoder {
                           : U(lanes == 1u);
         U values[] = {
             0u, flags & 512u, cacheLanes, 64u, flags & 65536u, flags & 8388608u,
-            (flags & (1u << 27)) ? 2u : U(bool(flags & 16777216u)), (flags >> 25) & 7u, rangeCoop, flags
+            (flags & (1u << 27)) ? 2u : U(bool(flags & 16777216u)), (flags >> 25) & 7u, rangeCoop, flags, flagsHigh
         };
-        VkSpecializationInfo spec{v2 ? 10u : 3u, fields, v2 ? sizeof(values) : 3u * sizeof(U), values};
+        VkSpecializationInfo spec{v2 ? 11u : 3u, fields, v2 ? sizeof(values) : 3u * sizeof(U), values};
         cp.stage.pSpecializationInfo = &spec;
-        for (U i = 0; i < (v2 ? 22u : 10u); i++) {
+        for (U i = 0; i < (v2 ? 23u : 10u); i++) {
             if (i >= 10 && i <= 12 && !(flags & 2048u))
                 continue;
-            if (i == 20)
+            if ((i == 20 || i == 22) && !(flagsHigh & 1u))
                 continue;
             if (i == 21 && !(flags & 4194304u))
                 continue;
@@ -752,7 +758,7 @@ struct SoloEncoder {
             if ((i == 17 || i == 19) && !(flags & 131072u))
                 continue;
             values[0] = i;
-            values[3] = i == 3 ? (rangeCoop ? 4u * rangeCoop : std::max(32u, lanes))
+            values[3] = i == 3 ? (rangeCoop ? rangeRoles * rangeCoop : std::max(32u, lanes))
                         : i == 12 ? (subgroupSize >= 64u ? 64u : 32u) : 64u;
             checkVk(vkCreateComputePipelines(dev, cache, 1, &cp, nullptr, &pipes[i]));
         }
@@ -858,7 +864,9 @@ struct SoloEncoder {
             if (v2) {
                 bool key = (frame % gop == 0);
                 U diagonals = (h % 16u ? 8u : 4u) * tw + th * 4u - 1u;
-                U passes = (i == 0 && key) ? diagonals : intraP ? 1u + diagonals : i == 1 ? 2u : 1u;
+                // Phase 11 codes the intra blocks of a tile in one group.
+                const bool tileIntra = i == 0 && !key && (flagsHigh & 1u);
+                U passes = tileIntra ? 2u : (i == 0 && key) ? diagonals : intraP ? 1u + diagonals : i == 1 ? 2u : 1u;
                 for (U pass = 0; pass < passes; pass++) {
                     if (pass) {
                         b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -888,6 +896,22 @@ struct SoloEncoder {
                                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
                                                  0, 1, &b, 0, nullptr, 0, nullptr);
                         };
+                        if (!key && (flagsHigh & 1u) && h >= 16u) {
+                            // Motion field: each colour of the checkerboard twice, up to 720
+                            // rows once, then the filter and intra decision. See solo_v2_motion.glsl.
+                            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[20]);
+                            for (const U step : {4u, 6u, 0u, 2u, 1u}) {
+                                if (h <= 720u && (step & 5u) == 0u) {
+                                    continue;
+                                }
+                                args[4] = step;
+                                vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), args);
+                                vkCmdDispatch(cmd, step == 1u ? w / 16u * (h / 16u) : (w / 32u * (h / 16u) + 1u) / 2u, 1, 1);
+                                publish();
+                            }
+                            args[4] = 0u;
+                            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), args);
+                        }
                         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[15]);
                         vkCmdDispatch(cmd, w / 32u * ((h + 31u) / 32u), 1, 1);
                         publish();
@@ -919,6 +943,9 @@ struct SoloEncoder {
                             vkCmdDispatch(cmd, w / 8u, 1, 1);
                         }
                         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[0]);
+                    } else if (tileIntra) {
+                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[22]);
+                        vkCmdDispatch(cmd, count, 1, 1);
                     } else if (intraP && pass) {
                         constexpr U cells = 32768u;
                         constexpr U plane = 1920u * 1088u * 3u / 8u;
@@ -934,7 +961,20 @@ struct SoloEncoder {
                 // lanes: the barrier before the range stage covers both.
                 if ((i == 2u || i == 3u) && (flags & 2048u)) {
                     for (U filter = i == 2u ? 10 : 12; filter <= (i == 2u ? 11u : 12u); filter++) {
-                        if (filter == 11) {
+                        if (filter == 11 && (flagsHigh & 1u)) {
+                            // Phase 11: blocks with many coefficients take a group each.
+                            args[4] = 1u;
+                            b.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                                 0, 1, &b, 0, nullptr, 0, nullptr);
+                            b.dstAccessMask &= ~VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+                            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), args);
+                            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[2]);
+                            vkCmdDispatchIndirect(cmd, buf[1], 4 * (ctrlV2 + 52u));
+                            args[4] = 0u;
+                            vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(args), args);
+                        } else if (filter == 11) {
                             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                                  0, 1, &b, 0, nullptr, 0, nullptr);
@@ -1032,14 +1072,16 @@ void solo_config_default(SoloConfig *cfg) {
     cfg->asset_dir = nullptr;
 }
 
-uint32_t solo_preset_flags(const char *name) {
+uint64_t solo_preset_flags(const char *name) {
     if (!name || !*name)
         return 0;
     std::string s;
     for (const char *p = name; *p; p++)
         s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
-    if (s == "quality" || s == "10" || s == "phase10" || s == "hq")
+    if (s == "quality" || s == "11" || s == "phase11" || s == "hq")
         return SOLO_FLAGS_QUALITY;
+    if (s == "10" || s == "phase10")
+        return SOLO_FLAGS_PHASE10;
     if (s == "9" || s == "phase9")
         return SOLO_FLAGS_PHASE9;
     if (s == "8b" || s == "phase8b")

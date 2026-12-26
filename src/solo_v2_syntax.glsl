@@ -9,6 +9,7 @@ void classify(uint sb,uint k){
     // The search window is below 256 pixels. Bit 14 is redundant sign
     // extension in the x component and can distinguish reference slots.
     vectors[k]=valid?(a[MV+root]&~16384u)|(refId(root)<<14):0;
+    if(phase11() && valid)vectors[k]=(vectors[k]&~8192u)|(a[FILTER+root]<<13);
     if(k<2)a[SB_MASK+2*sb+k]=0;
     barrier();
     for(uint s=4;s<=8;s*=2){
@@ -152,6 +153,19 @@ void writeDelta(uint mv,uint predictor){
     component(delta.y,MvAxis0);
     component(delta.x,MvAxis1);
 }
+// AV1 switchable filter: a zero global vector never signals one.
+uint codedFilter(uint idx){return (a[MODE+idx]&7)==1?0:2*a[FILTER+idx];}
+void filterSyntax(uvec2 b,uvec2 local,uint idx){
+    if(!phase11() || (a[MODE+idx]&7)==1)return;
+    uint side[2]=uint[](3u,3u);
+    for(uint axis=0;axis<2;axis++)if(local[axis]!=0){
+        uvec2 nb=b;--nb[axis];
+        uint at=leaf(nb);
+        if(a[INTRA+at]==0 && refId(at)==refId(idx))side[axis]=codedFilter(at);
+    }
+    uint ctx=side[0]==side[1]?side[0]:side[0]==3?side[1]:side[1]==3?side[0]:3;
+    sym(InterpFilter+2*ctx,codedFilter(idx),3);
+}
 void interSyntax(uvec2 b,uvec2 local,uint n,uint idx){
     uint data=a[MODE+idx],mode=data&7,num=(data>>4)&15,nearest=(data>>8)&15;
     uint sides=(data>>12)&3,total=data>>16;
@@ -225,11 +239,14 @@ uint coeffBase(uint idx,uint plane,uint side){
 }
 // Index of each supported predictor in the compact CDF bank.
 uint modeSlot(uint mode){return mode<=2?mode:mode-6;}
-void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
+// Sum of the DC signs along both edges, set by coefficientHead().
+int dcSign;
+// Everything a transform block codes before its levels. Returns its EOB.
+uint coefficientHead(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
     uint type=uint(plane!=0),n=side>>type,sz=uint(findMSB(n))-2;
     uint at=coeffBase(idx,plane,side),group=sz*2+type-1;
     uint eob=(a[EOB+idx]>>(10*plane))&1023,ctx=type*7;
-    int dcSign=0;
+    dcSign=0;
     for(uint axis=0;axis<2;axis++)if(local[axis]>0){
         bool nonzero=false;
         // DC sign is accumulated over the entire edge in units of 8 luma
@@ -246,7 +263,7 @@ void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
         ctx+=type*uint(nonzero);
     }
     sym(Txb_Skip+sz*13+ctx,uint(eob==0),2);
-    if(eob==0)return;
+    if(eob==0)return 0;
     if(plane==0){
         uint kind=multiTx!=0?a[TX_TYPE+idx]:0;
         if(kind>0 && kind<=3){
@@ -270,30 +287,89 @@ void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
         sym(Eob_Extra+group*9+e-2,rem>>(e-2),2);
         for(int j=e-3;j>=0;j--)bit1((rem>>j)&1);
     }
-    uint scan=scanTable(n);
-    for(int k=last;k>=0;k--){
-        uint pos=src[scan+k],x=pos%n,y=pos/n;
-        uint v=uint(abs(int(a[at+pos])));
-        uint r=magnitude(at,x+1,y,n),bot=magnitude(at,x,y+1,n),diag=magnitude(at,x+1,y+1,n);
-        if(k==last){
-            uint c=k==0?0:k<=int(n*n/8)?1:k<=int(n*n/4)?2:3;
-            sym(Coeff_Base_Eob+(group*4+c)*2,min(v,3u)-1,3);
-        }else{
-            uint sum=min(3u,r)+min(3u,bot)+min(3u,diag)+min(3u,magnitude(at,x+2,y,n))+min(3u,magnitude(at,x,y+2,n));
-            uint c=pos==0?0:min(4u,(sum+1)/2)+(x+y==1?1:x+y<4?6:11);
-            sym(Coeff_Base+(group*16+c)*2,min(3u,v),4);
-        }
-        if(v>=3){
-            uint c=min(6u,(r+bot+diag+1)/2)+(pos==0?0:max(x,y)<2?7:14);
-            for(uint i=3;i<=min(v,14u);i+=3)sym(Coeff_Br+(group*21+c)*2,min(v-i,3u),4);
-        }
+    return eob;
+}
+void levelTokens(uint at,uint n,uint group,int k,int last){
+    uint pos=src[scanTable(n)+k],x=pos&(n-1),y=pos>>findMSB(n);
+    uint v=uint(abs(int(a[at+pos])));
+    uint r=magnitude(at,x+1,y,n),bot=magnitude(at,x,y+1,n),diag=magnitude(at,x+1,y+1,n);
+    if(k==last){
+        uint c=k==0?0:k<=int(n*n/8)?1:k<=int(n*n/4)?2:3;
+        sym(Coeff_Base_Eob+(group*4+c)*2,min(v,3u)-1,3);
+    }else{
+        uint sum=min(3u,r)+min(3u,bot)+min(3u,diag)+min(3u,magnitude(at,x+2,y,n))+min(3u,magnitude(at,x,y+2,n));
+        uint c=pos==0?0:min(4u,(sum+1)/2)+(x+y==1?1:x+y<4?6:11);
+        sym(Coeff_Base+(group*16+c)*2,min(3u,v),4);
     }
-    for(int k=0;k<=last;k++){
-        int v=int(a[at+src[scan+k]]);
-        if(v==0)continue;
-        if(k==0)sym(Dc_Sign+type*3+(dcSign<0?1:dcSign>0?2:0),uint(v<0),2);
-        else bit1(uint(v<0));
-        if(abs(v)>=15)token(0x80000000u|uint(abs(v)-14));
+    if(v>=3){
+        uint c=min(6u,(r+bot+diag+1)/2)+(pos==0?0:max(x,y)<2?7:14);
+        for(uint i=3;i<=min(v,14u);i+=3)sym(Coeff_Br+(group*21+c)*2,min(v-i,3u),4);
+    }
+}
+void signTokens(uint at,uint n,uint type,int k){
+    int v=int(a[at+src[scanTable(n)+k]]);
+    if(v==0)return;
+    if(k==0)sym(Dc_Sign+type*3+(dcSign<0?1:dcSign>0?2:0),uint(v<0),2);
+    else bit1(uint(v<0));
+    if(abs(v)>=15)token(0x80000000u|uint(abs(v)-14));
+}
+void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
+    int last=int(coefficientHead(b,local,idx,plane,side))-1;
+    uint type=uint(plane!=0),n=side>>type,at=coeffBase(idx,plane,side),group=(uint(findMSB(n))-2)*2+type-1;
+    for(int k=last;k>=0;k--)levelTokens(at,n,group,k,last);
+    for(int k=0;k<=last;k++)signTokens(at,n,type,k);
+}
+// Phase 11 spreads a block with many coefficients over a whole group: lanes
+// count the tokens of equal shares of the levels and signs, a prefix sum
+// places them, and the shares are then written independently. The header of
+// each plane goes through shared memory because it precedes the levels.
+const uint HEAVY_JOBS=PRED2,HEAVY_EOB=48;
+shared uint headCount[stageID==2?3:1],share[stageID==2?64:1],planeTokens[stageID==2?3:1];
+shared int signSum[stageID==2?3:1];
+void place(uint j,uint word){a[(j<8?head:tape)+j]=word;}
+void heavyBlock(uint job,uint lane){
+    uint idx=a[HEAVY_JOBS+job],k=idx&63,sb=idx/64;
+    uvec2 b=8*uvec2(sb%(p.w/64),sb/(p.w/64))+
+        uvec2((k&1)|((k>>1)&2)|((k>>2)&4),((k>>1)&1)|((k>>2)&2)|((k>>3)&4));
+    uint side=8*a[SHAPE+idx],first=a[COUNTS+idx];
+    uvec3 eob=(uvec3(a[EOB+idx])>>uvec3(0,10,20))&1023;
+    if(lane<3){
+        stash=16*lane;usedSymbols=0;
+        coefficientHead(b,tileLocal(b),idx,lane,side);
+        headCount[lane]=usedSymbols;signSum[lane]=dcSign;planeTokens[lane]=0;
+        stash=~0u;
+    }
+    barrier();
+    // Levels of plane 0 from last to first, its signs, then planes 1 and 2.
+    uvec3 start=uvec3(0,2*eob.x,2*(eob.x+eob.y));
+    uint total=start.z+2*eob.z,m=(total+63)/64,sum=0;
+    for(uint e=lane*m;e<min(total,(lane+1)*m);e++){
+        uint pl=e<start.y?0:e<start.z?1:2,i=e-start[pl],n=side>>uint(pl!=0);
+        uint rank=i<eob[pl]?eob[pl]-1-i:i-eob[pl];
+        uint v=uint(abs(int(a[coeffBase(idx,pl,side)+src[scanTable(n)+rank]])));
+        uint tokens=i>=eob[pl]?uint(v!=0)+uint(v>=15):v<3?1:2+(min(v,14u)-3)/3;
+        sum+=tokens;
+        atomicAdd(planeTokens[pl],tokens);
+    }
+    share[lane]=sum;
+    barrier();
+    tape=TAPE+idx*SLOT;head=inlineAt(b);
+    capacity=side/8*(side/8)*SLOT;
+    uint at=first,pl=lane/16;
+    for(uint q=0;q<pl && q<3;q++)at+=headCount[q]+planeTokens[q];
+    if(pl<3 && lane%16<headCount[pl])place(at+lane%16,heads[lane]);
+    if(lane==63)a[COUNTS+idx]=at;
+    at=first;
+    for(uint i=0;i<lane;i++)at+=share[i];
+    for(uint e=lane*m;e<min(total,(lane+1)*m);e++){
+        pl=e<start.y?0:e<start.z?1:2;
+        uint i=e-start[pl],n=side>>uint(pl!=0),type=uint(pl!=0),from=coeffBase(idx,pl,side);
+        uint base16=headCount[0]+(pl>0?headCount[1]:0)+(pl>1?headCount[2]:0);
+        usedSymbols=at+base16;
+        dcSign=signSum[pl];
+        if(i<eob[pl])levelTokens(from,n,(uint(findMSB(n))-2)*2+type-1,int(eob[pl]-1-i),int(eob[pl])-1);
+        else signTokens(from,n,type,int(i-eob[pl]));
+        at=usedSymbols-base16;
     }
 }
 // A merged 64x64 skip leaves CurrentQIndex unchanged. Find the most
@@ -344,7 +420,7 @@ void syntaxBlock(uvec2 b){
         uint context=all(greaterThan(local,uvec2(0)))?(count==2?3:count):2*count;
         sym(IsInter+context,uint(intra==0),2);
     }
-    if(intra==0)interSyntax(b,local,n,idx);
+    if(intra==0){interSyntax(b,local,n,idx);filterSyntax(b,local,idx);}
     else{
         uint mode=intra-1;
         uint up=(topMode==2 || topMode==11)?1:(topMode==3 || topMode==12)?2:0;
@@ -352,6 +428,14 @@ void syntaxBlock(uvec2 b){
         sym(inter()?YMode+7*(n-1):Intra_Frame_Y_Mode+7*(5*up+left),mode,13);
         if(mode==1 || mode==2)sym(Angle_Delta+4*(mode-1),3,7);
         sym(Uv_Mode_Cfl_Allowed+7*modeSlot(mode),uvMode,14);
+    }
+    if(phase11() && (a[EOB+idx]&1023)+((a[EOB+idx]>>10)&1023)+(a[EOB+idx]>>20)>=HEAVY_EOB){
+        // heavyBlock() appends the coefficients and completes the count.
+        a[HEAVY_JOBS+atomicAdd(a[HEAVY_INDIRECT],1)]=idx;
+        if(coded32() && n==4)atomicAdd(a[CTRL+18],1);
+        a[COUNTS+idx]=usedSymbols;
+        atomicOr(a[SB_MASK+idx/32],1u<<(idx&31));
+        return;
     }
     if(!skip)for(uint pl=0;pl<3;pl++)coefficients(b,local,idx,pl,n*8);
     else if(n>1)atomicAdd(a[CTRL+9+findMSB(n)],1);
@@ -412,10 +496,14 @@ void tile(uint index){
 // Bit 30 replaces consume()'s fl==32768 test (adaptive: symbol 0).
 // The host enables it only for 16..64-wide subgroups (else scalar tile()).
 const uint RING=256;
-shared uint ring[stageID==3 && rangeCoop!=0?3*RING:1],symbols[stageID==3 && rangeCoop!=0?3*RING:1];
-shared uint ringCount[stageID==3 && rangeCoop!=0?3:1];
+// Phase 11 splits the coder. The range does not depend on the low end of the
+// interval, so one lane follows the range and another one adds the low end up.
+const bool SPLIT_CODER=(featureFlags2&1u)!=0;
+const uint RINGS=SPLIT_CODER?4:3;
+shared uint ring[stageID==3 && rangeCoop!=0?RINGS*RING:1],symbols[stageID==3 && rangeCoop!=0?RINGS*RING:1];
+shared uint ringCount[stageID==3 && rangeCoop!=0?RINGS:1],steps[SPLIT_CODER && stageID==3 && rangeCoop!=0?2*RING:1];
 // Words owned by the second adapter, one bit per ring entry.
-shared uint ringOwner[stageID==3 && rangeCoop!=0?3*RING/32:1];
+shared uint ringOwner[stageID==3 && rangeCoop!=0?RINGS*RING/32:1];
 // Adapter owning a tape word: raw, binary-coded and escape words go to 1.
 uint owner(uint word){
     if((word&0xc0000000u)!=0x40000000u)return 1;
@@ -472,11 +560,31 @@ void codeSymbol(uint item){
     rng=upper-lower;
     normalizeRange();
 }
+// Advance only the range. Returns the addend of the low end with the shift
+// above it, or the range in front of an escape, which is coded in one go.
+uint rangeStep(uint item){
+    uint before=rng;
+    if((item&0x80000000u)!=0){
+        for(int bit=2*findMSB(item&0x7fffffffu);bit>=0;--bit){
+            uint split=(((rng>>8)*256u)>>1)+4;
+            rng=(((item&0x7fffffffu)>>bit)&1)!=0?split:rng-split;
+            rng<<=15-findMSB(rng);
+        }
+        return 0x80000000u|before;
+    }
+    uint scale=(rng>>8)&255,tail=(item>>20)&1023;
+    uint upper=(item&0x40000000u)!=0?rng:((scale*(item&1023))>>1)+4*(tail+1);
+    rng=upper-((scale*((item>>10)&1023))>>1)-4*tail;
+    uint shift=15-findMSB(rng);
+    rng<<=shift;
+    return (before-upper)|(shift<<16);
+}
 void tileCoop(uint index,uint lane){
     base=index*STRIDE;
     uint role=lane/rangeCoop,f=lane%rangeCoop,S=rangeCoop;
     bool coder=role==0 && f==0;
-    if(coder){low=0;rng=32768;cnt=-9;len=0;partial=0;}
+    rng=32768;
+    if(coder){low=0;cnt=-9;len=0;partial=0;}
     uvec2 id=uvec2(index%tileCols(),index/tileCols());
     uvec2 start=tileOrigin(id)/8,end=tileOrigin(id+1)/8;
     uint bank=cacheCDF!=0?0:base+CDF;
@@ -487,11 +595,12 @@ void tileCoop(uint index,uint lane){
     if(role==3){
         uint sb=at.y*(p.w/64)+at.x;
         m0=a[SB_MASK+2*sb];m1=a[SB_MASK+2*sb+1];
-        for(uint w=f;w<3*RING/32;w+=S)ringOwner[w]=0;
+        for(uint w=f;w<RINGS*RING/32;w+=S)ringOwner[w]=0;
     }
     barrier();
-    for(uint k=0,b0=0,b1=2,b2=1;;k++){
-        // b0 = k%3 (fetch), b1 = (k-1)%3 (adapt), b2 = (k-2)%3 (code).
+    for(uint k=0,b0=0,b1=RINGS-1,b2=RINGS-2,b3=1;;k++){
+        // Buffers of this round: b0 fetch, b1 adapt, b2 code. The split coder
+        // follows the range in b2 and adds up the low end of b3.
         if(role==3){
             uint c=0;
             while(c<RING && !done){
@@ -534,13 +643,26 @@ void tileCoop(uint index,uint lane){
                 }
             }
         }
-        if(coder && k>=2){
+        if(SPLIT_CODER){
+            if(role==4 && f==0 && k>=2){
+                uint o=b2*RING,m=ringCount[b2],to=(k&1)*RING;
+                for(uint i=0;i<m;i++)steps[to+i]=rangeStep(symbols[o+i]);
+            }
+            if(coder && k>=3){
+                uint o=b3*RING,m=ringCount[b3],from=(~k&1)*RING;
+                for(uint i=0;i<m;i++){
+                    uint item=steps[from+i];
+                    if((item&0x80000000u)!=0){rng=item&65535;golomb(symbols[o+i]);}
+                    else{low+=item&65535;shiftLow(int(item>>16));}
+                }
+            }
+        }else if(coder && k>=2){
             uint o=b2*RING,m=ringCount[b2];
             for(uint i=0;i<m;i++)codeSymbol(symbols[o+i]);
         }
         barrier();
-        if(k>=1 && ringCount[b1]==0)break;
-        b2=b1;b1=b0;b0=b0==2?0:b0+1;
+        if(SPLIT_CODER?k>=2 && ringCount[b2]==0:k>=1 && ringCount[b1]==0)break;
+        b3=b2;b2=b1;b1=b0;b0=b0==RINGS-1?0:b0+1;
     }
     if(coder){
         finish();

@@ -66,7 +66,7 @@ def axes(g):
                     val='2*v[j]' if side==8 else '((11586*v[j]+2048)>>12)'
                     print(f'        if(multiTx!=0 && !wideTx() && kind==4){{for(int j=0;j<{side};j++)v[j]={val};}}else',file=g)
                 adst=fn.replace('dct','adst')
-                print(f'        if(((multiTx!=0 && !wideTx()) || (qualityPlus() && (stageID==0 || stageID==19))) && (kind&{1 if col else 2})!=0){adst}(v); else', file=g)
+                print(f'        if(((multiTx!=0 && !wideTx()) || (qualityPlus() && intraStage())) && (kind&{1 if col else 2})!=0){adst}(v); else', file=g)
             print(f'        {fn}(v);', file=g)
             for k, pos in enumerate(addr):
                 val = f'v[{k}]'
@@ -146,6 +146,17 @@ def build(tables, target):
             print(f'uint v=phase<8?(phase<4?{a}:{b}):(phase<12?{c}:{d});', file=g)
             print('return 2*bitfieldExtract(int(v),8*(phase&3),8);}', file=g)
         print('return 0;}', file=g)
+        # Phase 11: EIGHTTAP_SHARP at the even phases, all eight taps, halved.
+        sharp = [
+            0,0,0,128,0,0,0,0,   -2,6,-12,124,16,-6,4,-2,   -4,10,-22,116,38,-14,6,-2,   -4,10,-24,100,60,-20,8,-2,
+            -4,12,-24,80,80,-24,12,-4,   -2,8,-20,60,100,-24,10,-4,   -2,6,-14,38,116,-22,10,-4,   -2,4,-6,16,124,-12,6,-2]
+        print('uvec2 sharpTaps(int phase){', file=g)
+        for i in range(8):
+            row = sharp[8*i:8*i+8]
+            assert sum(row) == 128 and not any(v % 2 for v in row)
+            lo, hi = [sum(((v//2) & 255) << (8*j) for j, v in enumerate(row[k:k+4])) for k in (0, 4)]
+            print(f'if(phase=={i})return uvec2({lo}u,{hi}u);', file=g)
+        print('return uvec2(0);}', file=g)
         mark('Init', len(out))
         for q in range(4):
             bank = []
@@ -222,6 +233,11 @@ def build(tables, target):
                     mark(name, len(bank))
                 for x in vals:
                     pack([x])
+            # Phase 11, single-reference contexts of SVT default_switchable_interp_cdf.
+            if not q:
+                mark('InterpFilter', len(bank))
+            for row in [[31935,32720],[5568,32719],[422,2938],[28244,32608]]:
+                pack(row)
             if not q:
                 mark('MvJoint', len(bank))
             pack([4096,11264,19328])

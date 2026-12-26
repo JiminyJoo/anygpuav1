@@ -30,21 +30,21 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 
 > All numbers below are measured using pure Vulkan Compute (no hardware video encoder blocks). Test clips (`captureA/B` 1080p60 real-world footage vs. synthetic `pattern.py`) and flag revisions are noted explicitly.
 
-### 1. Latest Flagship Preset (Phase 10: `quality` / `SOLO_FLAGS=4061626279`)
+### 1. Latest Flagship Preset (Phase 11: `quality` / `SOLO_FLAGS=8356593575`)
 
 | GPU | OS | Resolution / Bitrate | Clip | Speed (fps) | Median Round Trip at 60 Hz Input | 60 Hz Real-Time (600f) |
 |---|---|---|---|---:|---:|---|
-| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | Real footage (2 clips) | **671.2 – 706.6 fps** | 2.5–2.6 ms | **0 / 1,200 late** (p99 4.6–4.8 ms) |
-| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | `pattern.py` | **866.5 fps** | — | — |
-| **NVIDIA GeForce RTX 5070 Ti** | Windows | 720p / 5 Mbps | `pattern.py` | **1395.0 fps** | — | — |
-| **AMD Radeon Integrated GPU (2-CU iGPU)** | Windows | 720p / 5 Mbps | Real footage (2 clips) | **95.7 – 97.1 fps** | 12.9 ms | 8 / 600 and 1 / 600 late (mostly keyframes) |
+| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | Real footage (2 clips) | **699.1 – 720.4 fps** | 2.5 ms | **0 / 1,200 late** (p99 4.4–4.5 ms) |
+| **NVIDIA GeForce RTX 5070 Ti** | Windows | 1080p / 8 Mbps | `pattern.py` | **961.0 fps** | — | — |
+| **NVIDIA GeForce RTX 5070 Ti** | Windows | 720p / 5 Mbps | `pattern.py` | **1593.7 fps** | — | — |
+| **AMD Radeon Integrated GPU (2-CU iGPU)** | Windows | 720p / 5 Mbps | Real footage (2 clips) | **99.3 – 103.4 fps** | 12.2–12.5 ms | 0–2 / 600 late (five runs per clip, median 1) |
 | **AMD Radeon Integrated GPU (2-CU iGPU)** | Windows | 720p / 5 Mbps (`balanced`, measured with Phase 9) | Real footage (2 clips) | **91.0 – 104.0 fps** | — | **0 / 1,200 late** |
 
 > Speeds use the CLI default of two frames in flight. The OBS / FFmpeg / AviUtl2 plugins encode one frame at a time and run about 25% slower than this (about 5% on the iGPU).
 
 ### 2. Cross-GPU Benchmarks (Phase 7B Baseline `SOLO_FLAGS=35094439` / Fast `423`, `pattern.py`, 8 Mbps)
 
-> Cross-platform verification measurements across Windows and Linux GPUs. Discrete GPUs are faster and higher quality on Phase 8A–10.
+> Cross-platform verification measurements across Windows and Linux GPUs. Discrete GPUs are faster and higher quality on Phase 8A–11.
 
 | GPU | OS | 1080p (`35094439`) | 720p (`35094439`) | 1080p Fast (`423`) | 720p Fast (`423`) | Notes |
 |---|---|---:|---:|---:|---:|---|
@@ -59,13 +59,14 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 
 | Encoder / Preset | Clip B (VMAF / PSNR-Y / SSIM) | Clip A (VMAF / PSNR-Y / SSIM) |
 |---|---|---|
-| **Solo GPU AV1 Phase 10 (`4061626279`)** | **88.590 / 34.410 / 0.99000** | **81.660 / 30.524 / 0.97037** |
+| **Solo GPU AV1 Phase 11 (`8356593575`)** | **90.316 / 34.864 / 0.99150** | **85.922 / 31.050 / 0.97516** |
+| Solo GPU AV1 Phase 10 (`4061626279`) | 88.590 / 34.410 / 0.99000 | 81.660 / 30.524 / 0.97037 |
 | Solo GPU AV1 Phase 9 (`1914142631`) | 87.861 / 34.131 / 0.98967 | 80.126 / 30.260 / 0.97004 |
 | Solo GPU AV1 Phase 8B (`840400807`) | 87.465 / 33.917 / 0.98896 | 80.178 / 30.232 / 0.97002 |
 | Solo GPU AV1 Phase 8A (`303529895`) | 86.050 / 33.413 / 0.98793 | 78.336 / 29.959 / 0.96650 |
 | SVT-AV1 v4.3.0 Preset 11 RTC (CPU reference) | 88.836 / 35.356 / 0.98898 | 78.553 / 30.627 / 0.96306 |
 
-- Phase 10 beats SVT-AV1 P11 RTC in VMAF on Clip A and in SSIM on both clips. Its VMAF on Clip B is still 0.25 lower, and SVT-AV1 leads in PSNR-Y on both clips.
+- Phase 11 beats SVT-AV1 P11 RTC in VMAF and SSIM on both clips. In PSNR-Y it leads only on Clip A and is 0.49 dB behind on Clip B. On seven clips not used for tuning, BD-rate against Phase 10 improves on 7/7 in VMAF, 6/7 in SSIM and 5/7 in PSNR-Y; a noise-dominated clip gets worse in PSNR-Y and SSIM.
 
 ---
 
@@ -119,6 +120,7 @@ anygpuav1/
 │   ├── solo_core.cpp             #   Shared encoder core (dynamic bitrate, force-keyframe)
 │   ├── solo_v2.comp              #   Main Solo v2 Compute shader entry & stage dispatcher
 │   ├── solo_v2_me.glsl           #   Hierarchical ME, full-256px subpel, temporal GOLDEN search
+│   ├── solo_v2_motion.glsl       #   Motion field propagation, filter choice, inter/intra decision
 │   ├── solo_v2_route.glsl        #   GPU-MCU indirect queue, Jev v2 integer MLP, rate control
 │   ├── solo_v2_tx.glsl           #   DCT/ADST transform, quantization, recon, 7/5-mode intra
 │   ├── solo_v2_filters.glsl      #   Deblocking Loop Filter (DLF) & Wave32/Wave64 CDEF
@@ -160,8 +162,9 @@ anygpuav1/
 
 | Preset | `SOLO_FLAGS` | Recommended Use |
 |---|---:|---|
-| **`quality`** (default) | `4061626279` | Discrete GPUs (Phase 10, highest quality) |
-| **`9`** | `1914142631` | Previous flagship (Phase 9) |
+| **`quality`** (default) | `8356593575` | Discrete GPUs (Phase 11, highest quality) |
+| **`10`** | `4061626279` | Previous flagship (Phase 10) |
+| **`9`** | `1914142631` | Older flagship (Phase 9) |
 | **`balanced`** | `303529895` | 2-CU iGPUs needing strict 0-late at 720p60 or lower GPU load (Phase 8A uniform tiles) |
 | **`fast`** | `35094439` | Lightweight mode / Phase 7B Jev v2 baseline |
 
@@ -182,9 +185,9 @@ anygpuav1/
 # 1. Generate shaders/tables and build the CLI (build/solo.exe)
 pwsh -NoProfile -File tools/build_solo.ps1
 
-# 2. Generate a synthetic test clip and encode (1080p60 / 8 Mbps / Phase 10)
+# 2. Generate a synthetic test clip and encode (1080p60 / 8 Mbps / Phase 11)
 python tools/pattern.py --raw-yuv build/test.yuv
-$env:SOLO_FLAGS='4061626279'
+$env:SOLO_FLAGS='8356593575'
 $env:SOLO_KBPS='8000'
 .\build\solo.exe build\test.yuv build\out.ivf 1920 1080 120 0 160 build\timing 64 0 120 56
 
@@ -211,7 +214,21 @@ bash tools/build_solo_core.sh
 bash tools/build_obs_solo.sh
 ```
 
-Prebuilt Windows binaries (CLI + OBS/FFmpeg/AviUtl2 plugins) and the standalone Linux test kit are available on the [GitHub Releases](https://github.com/mizuyoukanao/anygpuav1/releases) page. See [docs/integrations.md](docs/integrations.md) for detailed plugin installation instructions.
+Prebuilt Windows binaries (AV1 CLI, AV2 CLI, and OBS/FFmpeg/AviUtl2 plugins) and the standalone Linux test kit are available on the [GitHub Releases](https://github.com/mizuyoukanao/anygpuav1/releases) page. See [docs/integrations.md](docs/integrations.md) for detailed plugin installation instructions.
+
+---
+
+## Solo GPU AV2 (Experimental — Phase AV2-1)
+
+This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`.obu`)** encoder (`src/solo_av2*`, `tools/solo_av2*`). See [docs/solo-av2.md](docs/solo-av2.md) for full details.
+
+- **Conformance**: All 58 conformance conditions across 14 geometries (`16×16` to `1920×1088`, plus manual 4K `3840×2160`), Q 1–255, filter combinations, and tile grids pass **GPU recon == VideoLAN `dav2d --strict 1` bit-exact decode** and **cross-GPU RTX == Radeon `.obu` byte identity**.
+- **Measured 1080p60 / 8 Mbps Quality (2 Real-World Clips, 180f)**:
+  - Clip B: **VMAF 93.913 / PSNR-Y 37.476 dB / SSIM 0.99342** (BD-rate vs AV1 Phase 11: **−31.1% VMAF / −57.8% PSNR-Y / −19.1% SSIM**)
+  - Clip A: **VMAF 89.560 / PSNR-Y 33.507 dB / SSIM 0.97610** (BD-rate vs AV1 Phase 11: **−13.1% VMAF / −41.3% PSNR-Y / −4.9% SSIM**)
+  - **Speed**: RTX 5070 Ti **227.3 / 339.9 fps** (**0 / 1,198 late** at 60 Hz). Integrated 2-CU Radeon reaches 37.8 / 44.7 fps at 720p5M (below 60 Hz; use AV1 on 2-CU iGPUs).
+  - **Current limitations**: Intra-in-P is not implemented yet, causing regressions on synthetic clips with hard inversions like `pattern` (+43% VMAF vs AV1 Phase 11).
+- **Build**: Windows `pwsh -NoProfile -File tools/build_solo_av2.ps1`; Linux `bash tools/build_solo_av2.sh --snapshot-only`.
 
 ---
 
@@ -220,7 +237,7 @@ Prebuilt Windows binaries (CLI + OBS/FFmpeg/AviUtl2 plugins) and the standalone 
 ### License
 
 - This repository is licensed under the **[BSD 2-Clause License](LICENSE)**.
-- **AV1 Patents**: This project does not grant independent patent rights. Refer to the Alliance for Open Media's [AOMedia Patent License 1.0](https://aomedia.org/license/patent-license/) for AV1 patent terms.
+- **AV1 / AV2 Patents**: This project does not grant independent patent rights. Refer to the Alliance for Open Media's [AOMedia Patent License 1.0](https://aomedia.org/license/patent-license/) for patent terms.
 - **Plugin Distribution Notes**:
   - **OBS Studio plugin** (`integrations/obs/solo_obs.cpp`): Source is BSD 2-Clause; compiled binaries linked against GPLv2+ `libobs` must be redistributed under **GPLv2 or later**.
   - **FFmpeg encoder** (`integrations/ffmpeg/anygpu_solo_enc.c`): Source is BSD 2-Clause (compatible with LGPLv2.1+ and GPLv2+); compiled `ffmpeg` binaries follow FFmpeg's build configuration license.
@@ -228,13 +245,14 @@ Prebuilt Windows binaries (CLI + OBS/FFmpeg/AviUtl2 plugins) and the standalone 
 
 ### Credits & Acknowledgments
 
-Full license texts and attributions are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Full license texts and attributions are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [docs/solo-av2-notices.md](docs/solo-av2-notices.md).
 
-- **Alliance for Open Media (AOM)** — AV1 Bitstream Specification, `libaom`, and `SVT-AV1` (normative CDFs and integer transform butterfly schedules)
+- **Alliance for Open Media (AOM)** — AV1 / AV2 Bitstream Specifications, `libaom`, `SVT-AV1`, and `SVT-AV2` (normative CDFs and integer transform butterfly schedules)
+- **VideoLAN (`dav1d` / `dav2d`)** — Conformance decoding and AV2 normative table reference (BSD 2-Clause)
 - **maddog107 / av1gpu** — AV1 normative table generation and GPU range-coding design reference
 - **Kenkun** — AviUtl ExEdit2 Plugin SDK (`output2.h`, MIT License)
 - **OBS Project / FFmpeg / Khronos Group (Vulkan)** — Host plugin APIs and Vulkan Compute ecosystem
-- **VideoLAN (`dav1d`) / Netflix (`VMAF`)** — Conformance decoding and quality evaluation tools
+- **Netflix (`VMAF`)** — Quality evaluation tool
 - **Architectural references**:
   - `kusuriya-labs/shelf` (GPU-MCU / workgroup scheduling insights)
   - `jyohukuchan/rdna2-av1-gpu-encoding-postmortem` (GPU synchronization & granularity analysis)

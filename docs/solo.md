@@ -1,8 +1,26 @@
 # Solo 実験版 — Vulkan Compute だけで AV1 を生成
 
-## Phase 10 の推奨設定（画質・速度両立の主力）
+## Phase 11 の推奨設定（画質・速度両立の主力）
 
-主力フラグは **`SOLO_FLAGS=4061626279`**（Phase 9 の `1914142631` + bit 31）。bit 31 はこの組合せでだけ使える。[測定結果](../results/solo-phase10/report.md)、[実験記録](../results/solo-phase10/experiments.md)
+主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。bit 32 はこの組合せでだけ使える。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)
+
+```powershell
+$env:SOLO_FLAGS='8356593575'
+$env:SOLO_KBPS='8000'
+.\build\solo.exe input.yuv out.ivf 1920 1080 180 0 160 run 64 0 120 56
+```
+
+- **フラグは 64 ビット**: `SOLO_FLAGS` と C API の `flags` は `uint64_t`。シェーダには下位 32 ビットを `featureFlags`、上位を `featureFlags2` として渡す。既存の値の出力は変わらない。
+- **変更点**: 16×16 の半分だけを全探索して残りへ動きベクトルを伝搬、ブロックごとの SHARP / REGULAR 補間の切替、WHT によるイントラモード選択、構文化とレンジ符号化の高速化。
+- **高さ 720 以下**: 内蔵 GPU の 60 fps を優先し、補間の切替と WHT を省き、伝搬と探索を軽くし、キーフレームの容量を約 2.5 フレーム分に抑える。
+- **画質（1080p60、4 点 BD-rate、VMAF / PSNR-Y / SSIM）**: Phase 10 比で captureB −21.18% / −19.72% / −24.59%、captureA −13.23% / −12.85% / −12.98%。8 Mbps の VMAF は 90.32 と 85.92。ノイズ主体の素材などでは PSNR-Y や SSIM が悪化する。
+- **速度**: RTX 5070 Ti の 1080p8M で 720 / 699 fps、内蔵 Radeon の 720p5M で 99 / 103 fps。内蔵 GPU の 60 Hz 入力では 600 枚中 0～2 枚遅れるので、常に遅れ 0 が必要なら `balanced`（`303529895`）を使う。
+
+`SOLO_DP4A` などの環境変数は次の節のとおりで、Phase 11 でも同じ。
+
+## Phase 10 の設定（前世代）
+
+Phase 10 のフラグは **`SOLO_FLAGS=4061626279`**（Phase 9 の `1914142631` + bit 31）。bit 31 はこの組合せでだけ使える。[測定結果](../results/solo-phase10/report.md)、[実験記録](../results/solo-phase10/experiments.md)
 
 ```powershell
 $env:SOLO_FLAGS='4061626279'
