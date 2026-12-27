@@ -14,7 +14,7 @@ void setQuantizer(uint q){
 }
 // Layers: 0 key frame, then P frames at multiples of 16, 4 and 2, odd ones.
 const uint LAYERS=5u,KEY_MODEL=665u;
-const int LAYER_Q[LAYERS]=int[](-24,-8,-4,0,4);
+const int LAYER_Q[LAYERS]=int[](-27,-12,-6,0,6);
 uint layerOf(uint pos){return pos==0u?0u:(pos&15u)==0u?1u:(pos&3u)==0u?2u:(pos&1u)==0u?3u:4u;}
 int layerQuantizer(int base,uint layer){return clamp(base+LAYER_Q[layer],1,255);}
 

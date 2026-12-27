@@ -20,9 +20,26 @@ Double-click `play_av2.cmd` to choose a file, or drop an AV2 file onto it. Keep 
 
 AV1にも `.obu` ファイルがあります。ランチャーはAV2用です。関連付けを希望する場合だけ `pwsh -File tools/register_av2_player.ps1` を実行します。現在のユーザーの `.obu` に限って登録します。既定のアプリがある場合は「プログラムから開く」で選択してください。導入時には関連付けを変更していません。
 
+## 復号の選択
+
+既定では NASM で最適化した dav2d を 4 スレッドで動かす。この PC で 1080p60、8 Mbps の映像を 10 秒間再生したとき、ffplay の平均 CPU 使用率は既定で 3.14%、RTX 5070 Ti での Vulkan 復号で 5.06% だった。Vulkan 版も同じランチャーで選べる。設定は現在の PowerShell セッション内で有効。
+
+```powershell
+$env:SOLO_AV2_DEC = "gpu"
+$env:SOLO_AV2_GPU = "0"   # この環境では RTX。1 は Radeon
+.\build\av2-player\play_av2.cmd "D:\Videos\capture.mp4"
+$env:SOLO_AV2_DEC = "cpu"
+$env:SOLO_AV2_THREADS = "4"
+.\build\av2-player\play_av2.cmd "D:\Videos\capture.mp4"
+```
+
+Vulkan 版は初回のパイプライン作成に時間がかかる。連続計測でキャッシュを再利用する場合は `SOLO_AV2_DEC_CACHE` に書き込み可能なローカルの専用ファイルを指定する。複数プロセス間で同じファイルに同時に書き込まないこと。FFmpeg に渡すため GPU の復号画像を I420 で読み戻す。SDL が対応していれば YUV テクスチャで表示する。色指定のない映像はリミテッドレンジ、720 ライン以上は BT.709、それ未満は SMPTE 170M として扱う。
+
+FFmpeg からは入力の前に `-c:v anygpu_solo_av2_dec`、ffplay からは `-vcodec anygpu_solo_av2_dec` を指定する。Solo の範囲外の構文や Vulkan 初期化失敗では dav2d に自動で切り替わる。検証専用の `SOLO_AV2_REQUIRE_GPU=1` は切り替えを禁止し、`SOLO_AV2_FORCE_FALLBACK=17` は 0 起算の 17 枚目に切り替えを要求する。通常の再生ではどちらも環境変数から削除する。
+
 ## FFmpeg / FFprobe
 
-`build\ffmpeg-solo` と `build\av2-player` の3本は同一です。ローカルファイルとパイプ用のビルドで、AV1エンコーダーも含みます。H.264/HEVC入力やネットワーク配信には対応していません。AV2の復号はdav2dがCPU上で、符号化はVulkan ComputeがGPU上で行います。
+`build\ffmpeg-solo` と `build\av2-player` の3本は同一です。ローカルファイルとパイプ用のビルドで、AV1エンコーダーも含みます。H.264/HEVC入力やネットワーク配信には対応していません。AV2の復号はdav2dとVulkan Computeから選択できます。符号化はVulkan Computeで行います。
 
 Run these commands from the project root. Raw input is 8-bit planar 4:2:0. Use `-pix_fmt nv12` for NV12 and `-b:v 0` for a fixed quantizer.
 
@@ -70,7 +87,7 @@ OBS 33 uses its own FFmpeg libraries. Its standard MP4/FLV paths and bundled FFm
 
 ## ビルドと検証 / Build and verification
 
-Windows x64、Visual Studio Build Tools、Vulkan SDK、Python、Git、MSYS2 MinGW64のGCC/G++・Meson・Ninja・SDL2とMSYS makeが必要です。OBSはAV1と共通の `build/obs-dev/obs.lib` と `obsconfig.h` を使用します。検証には `build/real/captureB.yuv` と `build/dav2d/tools/dav2d.exe` が必要です。
+Windows x64、Visual Studio Build Tools、Vulkan SDK、Python、Git、MSYS2 MinGW64のGCC/G++・Meson・Ninja・SDL2とMSYS make、NASMが必要です。リポジトリ直下の `deps/nasm-2.16.03/nasm.exe` または PATH 上の NASM を使用します。OBSはAV1と共通の `build/obs-dev/obs.lib` と `obsconfig.h` を使用します。検証には `build/real/captureB.yuv` と `build/dav2d/tools/dav2d.exe` が必要です。
 
 ```powershell
 pwsh -File tools/build_solo_av2.ps1 --snapshot-only

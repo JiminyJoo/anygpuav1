@@ -1,6 +1,6 @@
 # Solo GPU AV2 の第三者表示
 
-対象は `src/solo_av2*`、`tools/solo_av2*` と、そこから生成する `build/solo_av2.spv`・`build/av2_tables.bin`。
+対象は `src/solo_av2*`、`tools/solo_av2*` と、そこから生成する `build/solo_av2.spv`・`build/solo_av2_dec.spv`・`build/av2_tables.bin`。
 
 | 由来 | 使い方 | ライセンス |
 |---|---|---|

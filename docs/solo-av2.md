@@ -1,8 +1,8 @@
-# Solo GPU AV2 — Vulkan Compute で AV2 を生成（Phase AV2-2）
+# Solo GPU AV2 — Vulkan Compute で AV2 を符号化・復号（Phase AV2-3）
 
 AV2 v1.0 の Section 5 OBU を Vulkan 1.1 の計算シェーダで生成する単体エンコーダ。8 bit 4:2:0、Main プロファイルの I・P フレームに対応する。CPU が I420 の入出力と 1 フレームにつき 1 回の投入を担当し、符号化の判断、再構成、フィルタ、エントロピー符号化、OBU の組立てはすべて GPU で行う。AV1 版とはファイルもバイナリも分かれている。
 
-[再生とプラグインの使い方](solo-av2-integrations.md)・[AV2-2 の測定結果](../results/solo-av2-phase2/report.md)・[比較実験](../results/solo-av2-phase2/experiments.md)・[AV2-1 の測定結果](../results/solo-av2-phase1/report.md)・[第三者表示](solo-av2-notices.md)
+[再生とプラグインの使い方](solo-av2-integrations.md)・[AV2-3 の測定結果](../results/solo-av2-phase3/report.md)・[比較実験](../results/solo-av2-phase3/experiments.md)・[AV2-2 の測定結果](../results/solo-av2-phase2/report.md)・[AV2-1 の測定結果](../results/solo-av2-phase1/report.md)・[第三者表示](solo-av2-notices.md)
 
 ## ビルド
 
@@ -17,7 +17,7 @@ Vulkan SDK（glslc、spirv-val、ヘッダ、ローダ）と Python 3.9 以上�
 bash tools/build_solo_av2.sh               # Linux、g++ -Wall -Wextra -Werror
 ```
 
-どちらも build/ に solo_av2（Windows では .exe）、solo_av2.spv、av2_tables.bin を生成する。表の生成スクリプトは deps/dav2d があれば既定 CDF や変換係数を抽出し、tools/solo_av2_tables.json と tools/solo_av2_butterflies.glsl を更新する。deps/ がない場合と `--snapshot-only` 指定時は同梱の 2 ファイルを使う。どちらの方法でも生成結果は同じになる。
+どちらも build/ に solo_av2（Windows では .exe）、solo_av2.spv、solo_av2_dec.spv、av2_tables.bin を生成する。表の生成スクリプトは deps/dav2d があれば既定 CDF や変換係数を抽出し、tools/solo_av2_tables.json と tools/solo_av2_butterflies.glsl を更新する。deps/ がない場合と `--snapshot-only` 指定時は同梱の 2 ファイルを使う。どちらの方法でも生成結果は同じになる。
 
 ## 使い方
 
@@ -60,17 +60,30 @@ bash tools/build_solo_av2.sh               # Linux、g++ -Wall -Wextra -Werror
 | 64 | 高速探索。粗探索の間引き、原寸探索の縮小、上下左右の半画素探索、最大 16×16 の変換、端を除き 16×16 のキー、自動タイルの増加 |
 | 128 | 前フレームのベクトルと市松模様の先行グループの探索結果を候補に追加 |
 
+## Vulkan 復号
+
+`src/solo_av2_dec_api.h` の C API は 1 回の呼び出しで Section 5 形式の時間単位を 1 個受け取る。CPU は OBU と非圧縮ヘッダーを確認し、タイルのバイト範囲を求める。圧縮データとオフセットを転送し、1 フレーム分のコマンドをまとめて 1 回投入する。
+
+1. タイルごとに 1 ワークグループを起動し、1 レーンが 15 bit の MSAC を逐次復号する。CDF は共有メモリに置き、指定タイルの更新結果を次のフレームへ引き継ぐ。分割、モード、動きベクトル、非ゼロ係数を GPU メモリに書き出す。
+2. ブロックごとに逆量子化と 4～32 点の逆 DCT を実行する。インターは LAST と同位置の GOLDEN を利用できる。イントラは 7 モードを扱い、タイルごとに 16×16 単位の波面を進める。逆変換・補間・予測・デブロック・CDEF は符号器と演算を共有する。
+3. フィルター後の画像を GPU 参照スロットに残す。`SoloAV2Image` は次回の呼び出しまで有効な I420 の 3 平面とストライドを返す。出力引数を NULL にすると参照だけ更新する。これは表示を省いた計測やフレームを捨てる処理に使える。
+
+対象は Solo の 8 bit 4:2:0、単層、閉じたキーで始まるストリーム。C API 単体は対応外の構文やデバイスエラーを返す。FFmpeg ラッパーは直前のキーからの圧縮パケットを保持し、失敗時に dav2d で再復号する。すでに出力した画像を捨ててから現在の時刻に追いつく。上限は 4,096 パケットまたは 128 MiB で、上限到達時にも CPU へ切り替える。以後その再生では CPU を使う。任意の外部ストリームの互換性は保証しない。
+
 ## 復号と検証
 
 ```powershell
 .\build\solo_av2.exe input.yuv out.obu 1920 1080 60 --q 126 --recon recon.yuv
 .\build\dav2d\tools\dav2d.exe --strict 1 -i out.obu -o dec.yuv
-Get-FileHash recon.yuv,dec.yuv
+pwsh -File tools/build_solo_av2_core.ps1
+.\build\test_solo_av2_dec.exe out.obu 0 gpu.yuv
+Get-FileHash recon.yuv,dec.yuv,gpu.yuv
+.\build\test_solo_av2_dec.exe out.obu 0 --discard
 python tools/solo_av2_verify.py standalone edges tools
 python tools/solo_av2_verify.py --baseline build/av2-1
 ```
 
-全項目の実行には NumPy、libvmaf 付き FFmpeg、dav2d、captureA/B、AV1 Phase 11 の実行環境、GPU 2 台が必要。未見素材の比較用に AV2-1（`7d53f1f`）の実行ファイル・シェーダ・表を別ディレクトリに保存し、`--baseline` で指定する。検証スクリプトは AV2-1 のシェーダと表を公開済みハッシュと照合する。符号器のビルドや通常のエンコードには不要。
+GPU 復号の照合では `build/ffmpeg-solo` の `anygpu_solo_av2_dec` を使い、CPU 切替を禁止する。全項目の実行には NumPy、libvmaf 付き FFmpeg、dav2d、captureA/B、AV1 Phase 11 の実行環境、GPU 2 台が必要。未見素材の比較用に AV2-1（`7d53f1f`）の実行ファイル・シェーダ・表を別ディレクトリに保存し、`--baseline` で指定する。検証スクリプトは AV2-1 のシェーダと表を公開済みハッシュと照合する。符号器のビルドや通常のエンコードには不要。
 
 ## 1 フレームの流れ
 
@@ -81,11 +94,11 @@ python tools/solo_av2_verify.py --baseline build/av2-1
 5. デブロックと CDEF を施した画像を次の参照にする。通常の投入ではフィルタと構文生成・レンジ符号化の独立した処理を同じバリアの前に置く。実際の重なりはドライバによる。
 6. 構文と係数のトークンを SB ごとに連続化する。MSAC は 128 個を 1 回分とし、取得、CDF 更新、区間幅の正規化、下限への加算、桁上がりの 5 段を重ねる。各段に 32 レーンを割り当て、共有メモリの 1 ワードに 16 bit の値を 2 つ格納する。ワークグループ内のバリアで同期し、ハードウェアのサブグループ幅には依存しない。出力バイト数が最大のタイルの CDF を次のフレームが引き継ぐ。最後にヘッダとタイルを連結する。
 
-キーの Q は基準より 24 小さい。P は 16 枚ごとに −8、4 枚ごとに −4、奇数番は +4。固定 Q でも適用する。レート制御時は場面転換でテクスチャが急増したら、新しいキーの Q にビット密度に応じた下限を設け、後続のサイズモデルを再学習する。静止区間でも直近のキーを基準に過度な再量子化を抑える。`--key-budget-pct` は定期キーに対する推定とサイズ制限に使う目標レートを抑え、残りの予算を後続フレームに配分する。実際のキーのバイト数や GPU 処理時間を保証する値ではない。場面転換で追加されるキーには適用しない。短時間のバーストや厳密な CBR 上限の保証はない。
+キーの Q は基準より 27 小さい。P は 16 枚ごとに −12、それ以外の 4 の倍数で −6、奇数番で +6。範囲は 1～255 に制限する。固定 Q でも適用する。レート制御時は場面転換でテクスチャが急増したら、新しいキーの Q にビット密度に応じた下限を設け、後続のサイズモデルを再学習する。静止区間でも直近のキーを基準に過度な再量子化を抑える。`--key-budget-pct` は定期キーに対する推定とサイズ制限に使う目標レートを抑え、残りの予算を後続フレームに配分する。実際のキーのバイト数や GPU 処理時間を保証する値ではない。場面転換で追加されるキーには適用しない。短時間のバーストや厳密な CBR 上限の保証はない。
 
 ## 制約
 
 - 8 bit I420、正方形分割と DCT、単方向予測。長方形分割、ADST、CfL、複合予測、SEF は未実装。
-- 段ごとのプロファイル時間とパイプの締め切りは異なる。特に内蔵 GPU の 60 Hz については[実測値](../results/solo-av2-phase2/report.md)を参照。
+- 段ごとのプロファイル時間とパイプの締め切りは異なる。特に内蔵 GPU の 60 Hz については[実測値](../results/solo-av2-phase3/report.md)を参照。
 - 起動直後や解像度変更時にシェーダコンパイルに数秒かかることがある。繰り返し測定には `--cache` を使える。
-- OBS、FFmpeg、AviUtl2 のプラグインにはまだつないでいない。
+- OBS と AviUtl2 は符号化に対応。復号の切り替えは同梱の FFmpeg と ffplay が対象。

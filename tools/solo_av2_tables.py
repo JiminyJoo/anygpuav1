@@ -381,11 +381,12 @@ def main():
     glslc, val = shutil.which("glslc"), shutil.which("spirv-val")
     if not glslc or not val:
         raise SystemExit("glslc and spirv-val are required (Vulkan SDK or shaderc + spirv-tools)")
-    spv = args.out / "solo_av2.spv"
-    subprocess.run([glslc, "--target-env=vulkan1.1", "-Werror", "-I", str(args.out), "-I", str(ROOT / "tools"),
-                    "-I", str(ROOT / "src"), str(ROOT / "src/solo_av2.comp"), "-o", str(spv)], check=True)
-    subprocess.run([val, "--target-env", "vulkan1.1", str(spv)], check=True)
-    print(f"shader: {spv.stat().st_size} bytes, spirv-val passed")
+    for stem in ("solo_av2", "solo_av2_dec"):
+        spv = args.out / f"{stem}.spv"
+        subprocess.run([glslc, "--target-env=vulkan1.1", "-Werror", "-I", str(args.out), "-I", str(ROOT / "tools"),
+                        "-I", str(ROOT / "src"), str(ROOT / f"src/{stem}.comp"), "-o", str(spv)], check=True)
+        subprocess.run([val, "--target-env", "vulkan1.1", str(spv)], check=True)
+        print(f"shader: {spv.stat().st_size} bytes, spirv-val passed")
 
 
 if __name__ == "__main__":

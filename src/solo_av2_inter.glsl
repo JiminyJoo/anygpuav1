@@ -35,7 +35,7 @@ int midPair(uint p0,uint p1,uint p2,uint p3,uint p4,uint p5,int t[6]){
 int rdLevel(int f,int dq,int d,out int gain){
     int v=abs(f)>>7,mag=(v+dq/2)/dq;
     int frac=((v-mag*dq)*256)/dq;
-    int weight=22+2*min(d,12);
+    int weight=20+3*min(d,12);
     int bits=int(levelBits(mag)),lower=mag>1?int(levelBits(mag-1)):0;
     if(mag>0 && 256+2*frac<((bits-lower)*weight>>3)){
         mag--;frac+=256;bits=lower;
@@ -135,21 +135,21 @@ void codeResidual(int dq,uvec2 cell){
     barrier();
 }
 
-void codeInter(){
-    uint lane=gl_LocalInvocationID.x;
-    uvec2 cell=gl_WorkGroupID.xy*4u;
-    if(cell.x>=CW || cell.y>=CH || !isInter())return;
-    int dq=int(a[CTRL+C_DQ]);
-    if(lane<16u){
-        uvec2 c=cell+uvec2(lane&3u,lane>>2);
-        bool in_=c.x<CW && c.y<CH;
-        uint s=in_?blkSize(a[BLK+cellIndex(c)]):0u;
-        tSize[lane]=s; tGoldError[lane]=0u;tGold[lane]=0u;
-        tOwner[lane]=(((lane>>2)>>s)<<s)*4u+(((lane&3u)>>s)<<s);
-        tMv[lane]=in_?a[MV+cellIndex(c)]:0u;
+void predictInter(uint lane,uvec2 cell){
+    // Static regions need no interpolation. Keep the decision uniform so
+    // the entire group can skip both passes and their shared-memory traffic.
+    uint motion=0u;
+    for(uint j=0u;j<16u;j++)motion|=tMv[j];
+    if(motion==0u){
+        for(uint i=lane*4u;i<1536u;i+=4u*GX){
+            uint pl=planeOf(i),r=i-regionOffset(pl),w=regionWidth(pl);
+            uvec2 o=cell*(pl==0u?8u:4u)+uvec2(r%w,r/w);
+            uint v=a[pixelWord(refFrame(),pl,o.x,o.y)];
+            for(uint j=0u;j<4u;j++)tPred[i+j]=int((v>>(8u*j))&255u);
+        }
+        barrier();
+        return;
     }
-    if(lane<48u){tEob[lane]=0u;tBits[lane]=0u;tErrPred[lane]=0u;tErrRec[lane]=0u;tCoded[lane]=0u;}
-    barrier();
     // Horizontal filter: 16 luma cells x 13 rows, then 32 chroma cells x 9 rows.
     // Pixels x and x + 2 share a multiplication; the results stay paired.
     for(uint t=lane;t<496u;t+=GX){
@@ -202,6 +202,24 @@ void codeInter(){
         }
     }
     barrier();
+}
+
+void codeInter(){
+    uint lane=gl_LocalInvocationID.x;
+    uvec2 cell=gl_WorkGroupID.xy*4u;
+    if(cell.x>=CW || cell.y>=CH || !isInter())return;
+    int dq=int(a[CTRL+C_DQ]);
+    if(lane<16u){
+        uvec2 c=cell+uvec2(lane&3u,lane>>2);
+        bool in_=c.x<CW && c.y<CH;
+        uint s=in_?blkSize(a[BLK+cellIndex(c)]):0u;
+        tSize[lane]=s; tGoldError[lane]=0u;tGold[lane]=0u;
+        tOwner[lane]=(((lane>>2)>>s)<<s)*4u+(((lane&3u)>>s)<<s);
+        tMv[lane]=in_?a[MV+cellIndex(c)]:0u;
+    }
+    if(lane<48u){tEob[lane]=0u;tBits[lane]=0u;tErrPred[lane]=0u;tErrRec[lane]=0u;tCoded[lane]=0u;}
+    barrier();
+    predictInter(lane,cell);
     for(uint t=lane;t<384u;t+=GX){
         uint i=t*4u,pl=planeOf(i),r=i-regionOffset(pl),w=regionWidth(pl),x=r%w,y=r/w,err=0u;
         uvec2 o=cell*(pl==0u?8u:4u);

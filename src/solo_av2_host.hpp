@@ -53,7 +53,7 @@ void check(VkResult r, const char* what) {
 
 struct Options {
     std::string input, output, recon, trace, cache, assetDir;
-    bool autoFast = false;
+    bool autoFast = false, decode = false;
     uint32_t w = 0, h = 0, frames = 0, device = 0, q = 110, kbps = 0, gop = 120, fps = 60, tools = 191;
     uint32_t tileCols = 0, tileRows = 0, keyBudgetPct = 100;
     bool scalar = false, validate = false, profile = false, lowLatency = false, quiet = false;
@@ -158,6 +158,12 @@ public:
     void open();
     void setRate(uint32_t kbps) { opt.kbps = kbps; }
     void forceKey(uint32_t frame) { gopStart = frame; }
+    // Decode uses the same command pool and mapped buffers, with one in-flight frame.
+    Push decodeParams{};
+    size_t packetBytes = 0;
+    bool download = true;
+    uint32_t* tileOffsets(uint32_t frame) { return static_cast<uint32_t*>(slots[frame % SLOTS].staging.map) + 8192; }
+    size_t packetCapacity() const { return size_t(cells) * 512 + 4096; }
     uint32_t gopStart = 0;
     // The mapped picture area for the next frame.
     uint8_t* picture(uint32_t frame) { return static_cast<uint8_t*>(slots[frame % SLOTS].staging.map) + IN_PICTURE * 4; }
@@ -180,7 +186,7 @@ private:
     Options opt;
     uint32_t cols = 1, rows = 1, unitsHigh = 1, waves = 1;
     uint32_t pw = 0, ph = 0, cells = 0, frameWords = 0, lumaWords = 0, tiles = 1;
-    uint64_t arenaWords = 0, framesAt = 0;
+    uint64_t arenaWords = 0, framesAt = 0, levelsAt = 0, blocksAt = 0;
     VkInstance instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -198,6 +204,9 @@ private:
     VkPipeline pipelines[STAGES] = {};
     Buffer arena;
     Slot slots[SLOTS];
+#ifdef _WIN32
+    HANDLE decodeTimer = nullptr;
+#endif
     std::vector<uint32_t> tables;
 
     void plan();
@@ -249,7 +258,9 @@ void Encoder::plan() {
     const uint64_t blk = pyramid + 2ull * (lumaWords / 16 + lumaWords / 64);
     const uint64_t me = blk + 5 * c, levels = me + 3 * c, counts = levels + 4ull * frameWords / 2;
     const uint64_t tokens = counts + 4 * c, stream = tokens + (48 + 264 + 72 + 72) * c;
-    arenaWords = stream + 64 * c + 2ull * tiles * cdf + c / 64 + 456 * c + 16;
+    levelsAt = levels;
+    blocksAt = blk;
+    arenaWords = opt.decode ? counts + 2ull * tiles * cdf : stream + 64 * c + 2ull * tiles * cdf + c / 64 + 456 * c + 16;
 }
 
 Buffer Encoder::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, int kind) {
@@ -354,7 +365,7 @@ void Encoder::createPipelines() {
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &setLayout, 1, &range};
     check(vkCreatePipelineLayout(device, &pl, nullptr, &layout), "vkCreatePipelineLayout");
-    const std::vector<char> code = asset("solo_av2.spv", opt.assetDir);
+    const std::vector<char> code = asset(opt.decode ? "solo_av2_dec.spv" : "solo_av2.spv", opt.assetDir);
     if (code.empty() || code.size() % 4) fail("invalid solo_av2.spv");
     std::vector<uint32_t> words(code.size() / 4);
     std::memcpy(words.data(), code.data(), words.size() * 4);
@@ -397,6 +408,8 @@ void Encoder::createPipelines() {
     std::atomic<int> result{VK_SUCCESS};
     const auto work = [&] {
         for (uint32_t i; (i = next++) < STAGES;) {
+            if (opt.decode && i != BEGIN && i != RANGE && i != COEFS && i != INTER &&
+                i != INTRA && i != DEBLOCK && i != CDEF && i != INGEST) continue;
             const VkResult r = vkCreateComputePipelines(device, cache, 1, &infos[i], nullptr, &pipelines[i]);
             if (r != VK_SUCCESS) result = r;
         }
@@ -423,6 +436,12 @@ void Encoder::open() {
     plan();
     createDevice();
     createPipelines();
+#ifdef _WIN32
+    // A high-resolution waitable timer avoids spinning inside a driver wait
+    // without changing the system-wide timer period. Older systems fall back.
+    if (opt.decode)
+        decodeTimer = CreateWaitableTimerExW(nullptr, nullptr, 2 /* high resolution */, TIMER_ALL_ACCESS);
+#endif
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     arena = createBuffer(arenaWords * 4, storage | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
         VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
@@ -432,11 +451,11 @@ void Encoder::open() {
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * SLOTS};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, SLOTS, 1, &ps};
     check(vkCreateDescriptorPool(device, &dp, nullptr, &sets), "vkCreateDescriptorPool");
-    const VkDeviceSize inputBytes = (IN_PICTURE * 4 + pictureBytes() + 7) & ~VkDeviceSize(3);
+    const VkDeviceSize inputBytes = (IN_PICTURE * 4 + (opt.decode ? packetCapacity() : pictureBytes()) + 7) & ~VkDeviceSize(3);
     for (Slot& s : slots) {
         s.staging = createBuffer(inputBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
         s.input = createBuffer(inputBytes, storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
-        s.transport = createBuffer(H_STREAM * 4 + VkDeviceSize(cells) * 256 + 4096, storage, 2);
+        s.transport = createBuffer(opt.decode ? 512 : H_STREAM * 4 + VkDeviceSize(cells) * 256 + 4096, storage, 2);
         if (!opt.recon.empty()) s.recon = createBuffer(VkDeviceSize(frameWords) * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 2);
         std::memcpy(s.staging.map, tables.data(), tables.size() * 4);
         VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
@@ -490,8 +509,22 @@ void Encoder::record(Slot& s, uint32_t frame) {
         RW | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     stamp(STAGES);
     if (frame == 0) vkCmdFillBuffer(s.cmd, arena.buffer, 0, VK_WHOLE_SIZE, 0);
-    const VkBufferCopy copy{0, 0, s.staging.size};
-    vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 1, &copy);
+    if (opt.decode && frame != 0) {
+        // Clear untransmitted coefficients and metadata, including the padding
+        // cells that the parallel reconstruction kernels can visit.
+        vkCmdFillBuffer(s.cmd, arena.buffer, blocksAt * 4, (levelsAt - blocksAt + 2ull * frameWords) * 4, 0);
+    }
+    if (opt.decode && frame >= SLOTS) {
+        // The immutable tables and geometry already reside in this slot.
+        const VkBufferCopy copies[] = {
+            {8192 * 4, 8192 * 4, tiles * 8},
+            {IN_PICTURE * 4, IN_PICTURE * 4, (packetBytes + 3) & ~size_t(3)}
+        };
+        vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 2, copies);
+    } else {
+        const VkBufferCopy copy{0, 0, opt.decode ? IN_PICTURE * 4 + ((packetBytes + 3) & ~size_t(3)) : s.staging.size};
+        vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 1, &copy);
+    }
     barrier(TR, VK_ACCESS_TRANSFER_WRITE_BIT, CS, RW);
     stamp(STAGES);
     vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s.set, 0, nullptr);
@@ -509,70 +542,87 @@ void Encoder::record(Slot& s, uint32_t frame) {
         run(stage, static_cast<uint32_t>((groups + y - 1) / y), y, wave, sync);
     };
     const uint32_t x32 = pw / 32, y32 = ph / 32, x16 = pw / 16, y16 = ph / 16;
-    run(BEGIN, 1);
-    stamp(BEGIN);
-    runLinear(INGEST, frameWords);
-    stamp(INGEST);
-    runLinear(PYRAMID, lumaWords / 16, 0);
-    runLinear(PYRAMID, lumaWords / 64, 1);
-    stamp(PYRAMID);
-    if (inter) {
-        run(COARSE, x32, y32); stamp(COARSE);
-        run(MIDDLE, x16, y16); stamp(MIDDLE);
-    }
-    run(RATE, 1, 1, 0); stamp(RATE);
-    if (inter) {
-        if (opt.tools & 128) {
-            run(INTEGER, x16 / 2, y16, 0);
-            run(INTEGER, x16 / 2, y16, 1);
-        } else run(INTEGER, x16, y16);
-        stamp(INTEGER);
-        run(PARTITION, x32, y32); stamp(PARTITION);
-        run(SUBPEL, x32, y32); stamp(SUBPEL);
-        run(INTER, x32, y32); stamp(INTER);
-        run(SKIPMERGE, pw / 64, ph / 64); stamp(SKIPMERGE);
-    }
-    // A P frame may turn into a key frame at a scene cut; its passes return at
-    // once in whichever half does not apply.
-    if (!inter || (opt.tools & 12)) {
+    if (opt.decode) {
+        push = decodeParams;
+        run(BEGIN, 1);
+        run(RANGE, tiles);
+        run(COEFS, pw / 8, ph / 8);
+        if (push.inter) run(INTER, x32, y32);
         for (uint32_t w = 0; w < waves; w++) run(INTRA, std::min(unitsHigh, w / 2 + 1), tiles, w);
-        stamp(INTRA);
-    }
-    // After reconstruction, syntax and filters have disjoint outputs.
-    // Keep timestamps serial for attribution, otherwise share barriers.
-    if (opt.tools & 1) {
-        runLinear(DEBLOCK, uint64_t(frameWords) / 4, 0, opt.profile || !inter);
-        stamp(DEBLOCK);
-    }
-    if (inter) { runLinear(MVPRED, cells); stamp(MVPRED); }
-    if (opt.tools & 1) {
-        runLinear(DEBLOCK, uint64_t(frameWords) / 4, 1, opt.profile);
-        stamp(DEBLOCK);
-    }
-    runLinear(MODES, cells, 0, opt.profile);
-    stamp(MODES);
-    runLinear(COEFS, uint64_t(cells) * 3);
-    stamp(COEFS);
-    run(COMPACT, pw / 64, ph / 64); stamp(COMPACT);
-    if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64, 0, opt.profile); stamp(CDEF); }
-    run(RANGE, tiles);
-    stamp(RANGE);
-    if (opt.tools & 16) {
-        // Copy the filtered anchor on the GPU, including unplanned scene cuts.
-        runLinear(INGEST, frameWords, 1);
+        if (opt.tools & 1) {
+            runLinear(DEBLOCK, frameWords / 4);
+            runLinear(DEBLOCK, frameWords / 4, 1);
+        }
+        if ((opt.tools & 3) != 1) run(CDEF, pw / 64, ph / 64);
+        if ((opt.tools & 16) && !(push.pos & 15)) runLinear(INGEST, frameWords, 1);
+        barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT | TR,
+                VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    } else {
+        run(BEGIN, 1);
+        stamp(BEGIN);
+        runLinear(INGEST, frameWords);
         stamp(INGEST);
+        runLinear(PYRAMID, lumaWords / 16, 0);
+        runLinear(PYRAMID, lumaWords / 64, 1);
+        stamp(PYRAMID);
+        if (inter) {
+            run(COARSE, x32, y32); stamp(COARSE);
+            run(MIDDLE, x16, y16); stamp(MIDDLE);
+        }
+        run(RATE, 1, 1, 0); stamp(RATE);
+        if (inter) {
+            if (opt.tools & 128) {
+                run(INTEGER, x16 / 2, y16, 0);
+                run(INTEGER, x16 / 2, y16, 1);
+            } else run(INTEGER, x16, y16);
+            stamp(INTEGER);
+            run(PARTITION, x32, y32); stamp(PARTITION);
+            run(SUBPEL, x32, y32); stamp(SUBPEL);
+            run(INTER, x32, y32); stamp(INTER);
+            run(SKIPMERGE, pw / 64, ph / 64); stamp(SKIPMERGE);
+        }
+        // A P frame may turn into a key frame at a scene cut; its passes return at
+        // once in whichever half does not apply.
+        if (!inter || (opt.tools & 12)) {
+            for (uint32_t w = 0; w < waves; w++) run(INTRA, std::min(unitsHigh, w / 2 + 1), tiles, w);
+            stamp(INTRA);
+        }
+        // After reconstruction, syntax and filters have disjoint outputs.
+        // Keep timestamps serial for attribution, otherwise share barriers.
+        if (opt.tools & 1) {
+            runLinear(DEBLOCK, uint64_t(frameWords) / 4, 0, opt.profile || !inter);
+            stamp(DEBLOCK);
+        }
+        if (inter) { runLinear(MVPRED, cells); stamp(MVPRED); }
+        if (opt.tools & 1) {
+            runLinear(DEBLOCK, uint64_t(frameWords) / 4, 1, opt.profile);
+            stamp(DEBLOCK);
+        }
+        runLinear(MODES, cells, 0, opt.profile);
+        stamp(MODES);
+        runLinear(COEFS, uint64_t(cells) * 3);
+        stamp(COEFS);
+        run(COMPACT, pw / 64, ph / 64); stamp(COMPACT);
+        if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64, 0, opt.profile); stamp(CDEF); }
+        run(RANGE, tiles);
+        stamp(RANGE);
+        if (opt.tools & 16) {
+            // Copy the filtered anchor on the GPU, including unplanned scene cuts.
+            runLinear(INGEST, frameWords, 1);
+            stamp(INGEST);
+        }
+        run(HEADER, 1);
+        barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        stamp(HEADER);
+        vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[PACK]);
+        vkCmdDispatchIndirect(s.cmd, arena.buffer, 16 * 4);
+        barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, CS, RW);
+        stamp(PACK);
+        run(RATE, 1, 1, 1, false);
+        barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT | TR, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        stamp(RATE);
     }
-    run(HEADER, 1);
-    barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
-    stamp(HEADER);
-    vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines[PACK]);
-    vkCmdDispatchIndirect(s.cmd, arena.buffer, 16 * 4);
-    barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, CS, RW);
-    stamp(PACK);
-    run(RATE, 1, 1, 1, false);
-    barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT | TR, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-    stamp(RATE);
-    if (s.recon.buffer) {
+    if (s.recon.buffer && download) {
         const VkBufferCopy rc{(framesAt + (3ull + (frame & 1)) * frameWords) * 4, 0, VkDeviceSize(frameWords) * 4};
         vkCmdCopyBuffer(s.cmd, arena.buffer, s.recon.buffer, 1, &rc);
         barrier(TR, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
@@ -590,11 +640,21 @@ void Encoder::submit(uint32_t frame) {
 
 const uint8_t* Encoder::finish(uint32_t frame, size_t& bytes) {
     Slot& s = slots[frame % SLOTS];
+#ifdef _WIN32
+    if (decodeTimer) {
+        LARGE_INTEGER delay;
+        delay.QuadPart = -5000; // relative 500 us
+        for (int i = 0; i < 200 && vkGetFenceStatus(device, s.fence) == VK_NOT_READY; ++i) {
+            if (!SetWaitableTimer(decodeTimer, &delay, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(decodeTimer, 100) != WAIT_OBJECT_0) break;
+        }
+    }
+#endif
     check(vkWaitForFences(device, 1, &s.fence, VK_TRUE, 20000000000ull), "vkWaitForFences");
     check(vkResetFences(device, 1, &s.fence), "vkResetFences");
     lastMilliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.started).count();
     for (const Buffer* b : {&s.transport, &s.recon})
-        if (b->memory && !b->coherent) {
+        if (b->memory && !b->coherent && (download || b != &s.recon)) {
             VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, b->memory, 0, VK_WHOLE_SIZE};
             check(vkInvalidateMappedMemoryRanges(device, 1, &r), "vkInvalidateMappedMemoryRanges");
         }
@@ -606,6 +666,12 @@ const uint8_t* Encoder::finish(uint32_t frame, size_t& bytes) {
         profiled++;
     }
     const uint32_t* host = static_cast<const uint32_t*>(s.transport.map);
+    if (opt.decode) {
+        for (uint32_t i = 0; i < tiles; i++)
+            if (host[i]) fail("tile " + std::to_string(i) + " syntax error " + std::to_string(host[i]));
+        bytes = pictureBytes();
+        return reconstruction(frame);
+    }
     bytes = host[0];
     lastQuantizer = host[1];
     lastKey = host[2] != 0;
@@ -625,6 +691,9 @@ const uint8_t* Encoder::finish(uint32_t frame, size_t& bytes) {
 }
 
 void Encoder::destroy() {
+#ifdef _WIN32
+    if (decodeTimer) CloseHandle(decodeTimer);
+#endif
     if (device) {
         vkDeviceWaitIdle(device);
         for (Slot& s : slots) {

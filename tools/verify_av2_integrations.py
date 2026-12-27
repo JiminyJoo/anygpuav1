@@ -27,7 +27,7 @@ OBS = PD / "obs-studio/plugins/anygpuav2_solo/bin/64bit"
 SYSTEM = os.environ["SystemRoot"]
 ENV = dict(os.environ, PATH=SYSTEM + r"\System32;" + SYSTEM, SOLO_AUO2_QUIET="1",
            SDL_VIDEODRIVER="dummy", SDL_RENDER_DRIVER="software", SDL_AUDIODRIVER="dummy")
-for key in ("SOLO_DIR", "SOLO_AV2_KBPS", "SOLO_AV2_TILES", "SOLO_AV2_FFMPEG"):
+for key in ("SOLO_DIR", "SOLO_AV2_KBPS", "SOLO_AV2_TILES", "SOLO_AV2_FFMPEG", "SOLO_AV2_REQUIRE_GPU", "SOLO_AV2_FORCE_FALLBACK"):
     ENV.pop(key, None)
 
 
@@ -93,6 +93,39 @@ def decode(path, ref, frames, audio=False):
         else:
             same(elementary, ref)
         check(md5 == "MD5=" + strict(elementary), f"strict decoder mismatch: {path} {ext}")
+    if path.name.startswith("ff."):
+        # Compare decoded planes including every frame. Require actual Vulkan
+        # work on each adapter, then exercise replay on a non-key picture.
+        def pixels(device, force=None):
+            options = dict(ENV, SOLO_AV2_GPU=str(device),
+                           SOLO_AV2_DEC_CACHE=str(work / f"gpu{device}.cache"))
+            if force is None:
+                options["SOLO_AV2_REQUIRE_GPU"] = "1"
+            else:
+                options.pop("SOLO_AV2_REQUIRE_GPU", None)
+                options["SOLO_AV2_FORCE_FALLBACK"] = str(force)
+            yuv = work / "vulkan.yuv"
+            log = run(FF, "-v", "warning", "-y", "-xerror", "-c:v", "anygpu_solo_av2_dec", "-i", path,
+                      "-map", "0:v:0", "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", yuv, env=options)
+            check(("falling back to libdav2d" in log) == (force is not None), log)
+            return digest(yuv)
+
+        def digest(p):
+            x = hashlib.sha256()
+            with p.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    x.update(chunk)
+            return x.hexdigest()
+
+        raw = work / "strict.yuv"
+        if not raw.exists():
+            run(DAV, "--strict", 1, "-i", ref, "-o", raw)
+        expected = digest(raw)
+        for device in range(2):
+            check(pixels(device) == expected, f"Vulkan GPU {device} differs: {path}")
+        if path.suffix == ".mp4":
+            check(pixels(0, 17) == expected, "mid-GOP replay mismatch")
+        print(f"PASS {path.name} Vulkan GPU 0,1 SHA256={expected}", flush=True)
     print(f"PASS {path.name} {frames} frames {md5}", flush=True)
 
 
@@ -107,12 +140,19 @@ def play(path, audio):
             # ffplay explicitly disables video with -nodisp. Test this separately.
             log = run(directory / "ffplay.exe", *args, "-nodisp", path, timeout=20)
             check("Audio: aac" in log and "M-A:" in log, log[-1000:])
+    if path.name.startswith("ff."):
+        gpu_env = dict(ENV, SOLO_AV2_REQUIRE_GPU="1", SOLO_AV2_GPU="0",
+                       SOLO_AV2_DEC_CACHE=str(work / "gpu0.cache"))
+        log = run(PLAYER / "ffplay.exe", *args, "-vcodec", "anygpu_solo_av2_dec", path, env=gpu_env, timeout=45)
+        check("ffplay_buffer" in log and ("A-V:" if audio else "M-V:") in log
+              and "AV2 GPU rejected" not in log, log[-1500:])
+        print(f"PASS ffplay Vulkan SDL2 dummy {path.name}", flush=True)
     print(f"PASS ffplay x2 SDL2 dummy {path.name} audio={audio}", flush=True)
 
 
 def verify(args):
     for name in ("ffmpeg.exe", "ffprobe.exe", "ffplay.exe", "SDL2.dll", "libwinpthread-1.dll",
-                 "libgcc_s_seh-1.dll", "libstdc++-6.dll", "av2_tables.bin", "solo_av2.spv"):
+                 "libgcc_s_seh-1.dll", "libstdc++-6.dll", "av2_tables.bin", "solo_av2.spv", "solo_av2_dec.spv"):
         same(PLAYER / name, FFDIR / name)
     for directory in (AVI, OBS):
         for name in ("av2_tables.bin", "solo_av2.spv"):

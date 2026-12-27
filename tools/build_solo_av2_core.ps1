@@ -37,7 +37,11 @@ cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS
     /c src/solo_av2_core.cpp /Fo:build/solo_av2_core.obj
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-lib.exe /nologo /OUT:build/solo_av2_core.lib build/solo_av2_core.obj
+cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
+    /Isrc /external:W0 "/external:I$env:VULKAN_SDK\Include" `
+    /c src/solo_av2_dec.cpp /Fo:build/solo_av2_dec.obj
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+lib.exe /nologo /OUT:build/solo_av2_core.lib build/solo_av2_core.obj build/solo_av2_dec.obj
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 cl.exe /nologo /utf-8 /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
@@ -46,4 +50,9 @@ cl.exe /nologo /utf-8 /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
     /link "/LIBPATH:$env:VULKAN_SDK\Lib" vulkan-1.lib
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
+    /Isrc tools/test_solo_av2_dec.cpp build/solo_av2_core.lib `
+    /Fo:build/test_solo_av2_dec.obj /Fe:build/test_solo_av2_dec.exe `
+    /link "/LIBPATH:$env:VULKAN_SDK\Lib" vulkan-1.lib
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 Write-Host 'Built build/solo_av2_core.lib successfully.'

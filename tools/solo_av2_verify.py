@@ -32,7 +32,8 @@ from solo_phase9 import bd_rate
 EXE = ".exe" if os.name == "nt" else ""
 ENCODER = ROOT / f"build/solo_av2{EXE}"
 DECODER = ROOT / f"build/dav2d/tools/dav2d{EXE}"
-OUT = ROOT / "results/solo-av2-phase2"
+OUT = ROOT / "results/solo-av2-phase3"
+PHASE2 = ROOT / "results/solo-av2-phase2/comparison.json"
 PHASE1 = ROOT / "results/solo-av2-phase1/comparison.json"
 BASELINE = ROOT / "build/av2-1"
 FAST_TOOLS = {0: 199, 1: 197}
@@ -124,6 +125,16 @@ def proof(work, yuv, w, h, frames, gpu, *extra, validate=True):
     if recon.stat().st_size != w * h * 3 // 2 * frames or sha(recon) != sha(dec):
         raise RuntimeError(f"{w}x{h} gpu {gpu} {extra}: reconstruction differs from dav2d")
     out = sha(obu), keys, sha(dec), obu.stat().st_size
+    # A GPU rejection must fail the run. Do not accept CPU replay as GPU proof.
+    gpu_yuv = work / "gpu.yuv"
+    env = dict(os.environ, SOLO_AV2_GPU=str(gpu), SOLO_AV2_REQUIRE_GPU="1", SOLO_AV2_VALIDATE="1")
+    if "--cache" in extra:
+        env["SOLO_AV2_DEC_CACHE"] = str(extra[extra.index("--cache") + 1]) + ".dec"
+    r = run([ROOT / f"build/ffmpeg-solo/ffmpeg{EXE}", "-v", "error", "-xerror",
+             "-c:v", "anygpu_solo_av2_dec", "-i", obu, "-fps_mode", "passthrough",
+             "-c:v", "rawvideo", "-f", "rawvideo", "-y", gpu_yuv], env=env)
+    if r.stderr.strip() or sha(gpu_yuv) != out[2]:
+        raise RuntimeError(f"GPU decoder {gpu} differs at {w}x{h} {extra}: {r.stderr[-800:]}")
     for path in (("--scalar-range",), ("--low-latency",), ("--scalar-range", "--low-latency")):
         r = encode(yuv, work / "alternate.obu", w, h, frames, gpu, "--quiet", *extra, *path)
         if r.stderr.strip() or sha(work / "alternate.obu") != out[0]:
@@ -163,7 +174,7 @@ def matrix(label, cases):
         (a, keys, pixels, size), b = rows[name, 0], rows[name, 1]
         expect(rows[name, 0] == b, f"{label} {name}: {w}x{h} {' '.join(map(str, extra))} RTX = Radeon, recon = dav2d, {keys} key, {a[:12]}")
         out[name] = {"size": [w, h], "frames": frames, "options": " ".join(map(str, extra)), "bytes": size, "key_frames": keys,
-                     "obu_sha256": a, "yuv_sha256": pixels, "gpus": list(GPU.values()), "validation_messages": 0,
+                     "obu_sha256": a, "yuv_sha256": pixels, "vulkan_decode_sha256": pixels, "gpus": list(GPU.values()), "validation_messages": 0,
                      "identical_modes": ["cooperative-2", "scalar-2", "cooperative-1", "scalar-1"]}
     return out
 
@@ -354,12 +365,12 @@ def blind():
             shutil.rmtree(folder)
             print(c, enc, kbps, row["mbps"], row["vmaf"], flush=True)
             return row
-        names = ("av1_phase11", "av2_phase1", "av2_phase2")
+        names = ("av1_phase11", "av2_phase1", "av2_phase3")
         keys = [(c, n, r) for c in clips for n in names for r in RATES]
         with futures.ThreadPoolExecutor(3) as pool:
             rows = dict(zip(keys, pool.map(job, keys)))
         points = {c: {n: {str(r): rows[c, n, r] for r in RATES} for n in names} for c in clips}
-        bd = compare({c: points[c]["av2_phase2"] for c in clips},
+        bd = compare({c: points[c]["av2_phase3"] for c in clips},
                      {c: {n: points[c][n] for n in names[:2]} for c in clips})
         return {"frames": 120, "sources": sources, "inputs": {c: sha(x) for c, x in clips.items()},
                 "points": points, "bd": bd}
@@ -471,6 +482,7 @@ def pipe(extended=False):
     if extended:
         cases = [(1, 720, 5000, 30, mask, grid, pct) for mask, grid, pct in (
             (197, "16x8", 100), (196, "16x8", 100), (196, "8x8", 100), (197, "16x8", 50))]
+        cases.extend((1, 720, 5000, 60, 197, "16x8", pct) for pct in (100, 50))
     for dev, h, kbps, hz, mask, grid, pct in cases:
         extra = ["--tiles", grid, "--key-budget-pct", str(pct)] if grid else []
         frames = 600 if hz == 60 else 360
@@ -535,7 +547,7 @@ def standalone():
     text = run([sys.executable, tree / "tools/solo_av2_tables.py"]).stdout
     expect("from snapshots" in text and "spirv-val passed" in text, "rebuilt from snapshots, spirv-val passed")
     out = {}
-    for name in ("solo_av2.spv", "av2_tables.bin"):
+    for name in ("solo_av2.spv", "solo_av2_dec.spv", "av2_tables.bin"):
         a, b = sha(ROOT / "build" / name), sha(tree / "build" / name)
         expect(a == b, f"{name} is identical {a[:16]}")
         out[name] = a
@@ -571,8 +583,20 @@ def main():
                    for a, b in (("135", "143"), ("143", "159"), ("159", "191"))}
         del stages["191"]
         parts["ablation"] = {"points": stages, "bd": changes}
+        prev = json.loads(PHASE2.read_text(encoding="utf-8"))
+        for key in ("quality", "generated", "blind"):
+            rows = parts[key]["points"]
+            ref = prev[key]["points"]
+            if key == "blind":
+                rows = {c: p["av2_phase3"] for c, p in rows.items()}
+                ref = {c: p["av2_phase2"] for c, p in ref.items()}
+            parts[key]["bd"].update(compare(rows, {c: {"av2_phase2": p} for c, p in ref.items()}))
+        playback = {n: json.loads((OUT / (n + ".json")).read_text(encoding="utf-8"))
+                    for n in ("scalar", "simd", "cpu", "cpu2", "cpu4", "gpu", "gpu-timer", "gpu-final", "cpu-final")
+                    if (OUT / (n + ".json")).exists()}
         save(OUT / "comparison.json", {
-            "encoder": "Solo GPU AV2 Phase AV2-2", "quality_tools": 191, **parts, "speed": speeds,
+            "playback": playback,
+            "encoder": "Solo GPU AV2 Phase AV2-3", "quality_tools": 191, **parts, "speed": speeds,
             "av1_phase11": {"flags": old["flags"], "quality": old["quality"], "speed": {
                 k: {m: v[m] for m in ("fps", "p50_ms", "p99_ms")} for k, v in old["speed"].items() if k.endswith("_p11")},
                 "pipe": {k: v for k, v in old["pipe"].items() if k.endswith("_p11")}}})

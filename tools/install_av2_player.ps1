@@ -5,7 +5,7 @@ $ff = 'build\ffmpeg-solo'
 $player = 'build\av2-player'
 $dlls = 'libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','SDL2.dll'
 $assets = 'solo_av2.spv','av2_tables.bin'
-$files = $dlls + $assets + @('ffmpeg.exe','ffprobe.exe','ffplay.exe','solo_v2.spv','solo_v2_dp4a.spv','av1_tables_v2.bin')
+$files = $dlls + $assets + @('solo_av2_dec.spv','ffmpeg.exe','ffprobe.exe','ffplay.exe','solo_v2.spv','solo_v2_dp4a.spv','av1_tables_v2.bin')
 New-Item -ItemType Directory -Force -Path $player | Out-Null
 foreach ($file in $files) { Copy-Item -LiteralPath "$ff\$file" -Destination $player -Force }
 Copy-Item -LiteralPath 'tools\play_av2.cmd' -Destination $player -Force
@@ -26,7 +26,20 @@ if ($Plugins) {
         Copy-Item -LiteralPath "build\$file" -Destination $avi -Force
         Copy-Item -LiteralPath "build\$file" -Destination $obs -Force
     }
-    Copy-Item -LiteralPath 'build\aviutl2-av2\anygpuav2_solo.auo2' -Destination $avi -Force
+    $module = Join-Path $avi 'anygpuav2_solo.auo2'
+    $newModule = 'build\aviutl2-av2\anygpuav2_solo.auo2'
+    if (!(Test-Path -LiteralPath $module) -or (Get-FileHash $module).Hash -ne (Get-FileHash $newModule).Hash) {
+        try {
+            Copy-Item -LiteralPath $newModule -Destination $module -Force
+        } catch [System.IO.IOException] {
+            # An open AviUtl2 process can keep the previous image mapped.
+            $backup = $module + '.' + (Get-Date -Format yyyyMMddHHmmss) + '.bak'
+            Move-Item -LiteralPath $module -Destination $backup -ErrorAction Stop
+            try { Copy-Item -LiteralPath $newModule -Destination $module -ErrorAction Stop }
+            catch { Move-Item -LiteralPath $backup -Destination $module -ErrorAction Stop; throw }
+            Write-Host "Previous module retained at $backup. Restart AviUtl2 to load the update."
+        }
+    }
     Copy-Item -LiteralPath 'build\obs-solo-av2\anygpuav2_solo.dll' -Destination $obs -Force
     Copy-Item -LiteralPath 'integrations\obs\record_av2.lua' -Destination $obs -Force
     Write-Host "Installed AV2 in $avi and $obs"

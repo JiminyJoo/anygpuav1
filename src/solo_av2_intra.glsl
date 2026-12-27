@@ -64,6 +64,25 @@ int satd4(int d[16]){
     return (sum+1)>>1;
 }
 
+void loadEdges(uint lane,uvec2 cell,uvec2 at,int n,bool hasTop,bool hasLeft,bool aboveRight,bool belowLeft,bool leftReady){
+    // Edges for all planes; index n holds the far corner of smooth modes.
+    if(lane<35u){
+        uint pl=lane<17u?0u:lane<26u?1u:2u,i=pl==0u?lane:lane-8u-9u*pl;
+        if(i>uint(n>>(pl==0u?0:1)))return;
+        int m=n>>(pl==0u?0:1),e=int(pl)*20,k=int(i);
+        ivec2 unit=ivec2(cell*8u)>>(pl==0u?0:1),o=ivec2(at)>>(pl==0u?0:1);
+        int top,left;
+        if(hasTop)top=neighbour(pl,unit,o.x+(k<m || aboveRight?k:m-1),o.y-1);
+        else top=hasLeft?neighbour(pl,unit,o.x-1,o.y):127;
+        if(hasLeft)left=neighbour(pl,unit,o.x-1,o.y+(k<m || (belowLeft && leftReady)?k:m-1));
+        else left=hasTop?neighbour(pl,unit,o.x,o.y-1):129;
+        iTop[e+k]=top;iLeft[e+k]=left;
+        if(k==0){
+            iCorner[pl]=hasTop && hasLeft?neighbour(pl,unit,o.x-1,o.y-1):hasLeft?left:hasTop?top:128;
+        }
+    }
+}
+
 // Codes one block of the unit: "opt" selects the trial buffers (0: 8x8 split,
 // 1: 16x16), (bx,by) the luma offset inside the unit and lg log2 of the size.
 void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
@@ -78,22 +97,7 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
     // A coded below-left block outside the unit may belong to a later
     // wavefront, so modes that would read it are not used there.
     bool leftReady=!belowLeft || (lg==3u && b.y==0u);
-    // Edges for all planes; index n holds the far corner of smooth modes.
-    for(uint pl=0u;pl<3u;pl++){
-        uint i=lane-pl*20u;
-        if(lane<pl*20u || i>uint(n>>(pl==0u?0:1)))continue;
-        int m=n>>(pl==0u?0:1),e=int(pl)*20,k=int(i);
-        ivec2 unit=ivec2(cell*8u)>>(pl==0u?0:1),o=ivec2(at)>>(pl==0u?0:1);
-        int top,left;
-        if(hasTop)top=neighbour(pl,unit,o.x+(k<m || aboveRight?k:m-1),o.y-1);
-        else top=hasLeft?neighbour(pl,unit,o.x-1,o.y):127;
-        if(hasLeft)left=neighbour(pl,unit,o.x-1,o.y+(k<m || (belowLeft && leftReady)?k:m-1));
-        else left=hasTop?neighbour(pl,unit,o.x,o.y-1):129;
-        iTop[e+k]=top;iLeft[e+k]=left;
-        if(k==0){
-            iCorner[pl]=hasTop && hasLeft?neighbour(pl,unit,o.x-1,o.y-1):hasLeft?left:hasTop?top:128;
-        }
-    }
+    loadEdges(lane,cell,at,n,hasTop,hasLeft,aboveRight,belowLeft,leftReady);
     if(lane<14u)iCost[lane]=0u;
     if(lane<3u)iEob[lane]=0u;
     if(lane==0u){iDist=0u;iBits=0u;}

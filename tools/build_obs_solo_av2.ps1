@@ -35,21 +35,21 @@ if (-not (Test-Path 'build/obs-dev/obs.lib')) {
 $outDir = 'build/obs-solo-av2'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-$inc = '/Isrc', '/Ideps/obs-studio/libobs', '/Ibuild/obs-dev'
+$inc = '/Isrc', '/external:W0', '/external:Ideps/obs-studio/libobs', '/Ibuild/obs-dev'
 
-cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W3 /D_CRT_SECURE_NO_WARNINGS `
+cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
     @inc /LD integrations/obs/solo_av2_obs.cpp build/solo_av2_core.lib build/obs-dev/obs.lib `
     /Fo:$outDir/solo_av2_obs.obj /Fe:$outDir/anygpuav2_solo.dll `
     /link "/LIBPATH:$env:VULKAN_SDK\Lib" vulkan-1.lib
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 if ($BuildTest) {
-    cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W3 /D_CRT_SECURE_NO_WARNINGS `
+    cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS `
         @inc integrations/obs/solo_av2_obs.cpp integrations/obs/test_obs_solo_av2.cpp build/solo_av2_core.lib `
         /Fo:$outDir/ /Fe:$outDir/test_obs_solo_av2.exe `
         /link "/LIBPATH:$env:VULKAN_SDK\Lib" vulkan-1.lib
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W3 /D_CRT_SECURE_NO_WARNINGS @inc `
+    cl.exe /nologo /utf-8 /std:c++17 /EHsc /MD /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS @inc `
         integrations/obs/test_libobs_av2.cpp build/obs-dev/obs.lib `
         /Fo:$outDir/test_libobs_av2.obj /Fe:$outDir/test_libobs_av2.exe
     if ($LASTEXITCODE) { exit $LASTEXITCODE }

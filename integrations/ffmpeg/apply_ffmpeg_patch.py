@@ -56,6 +56,15 @@ def main() -> int:
         if subprocess.run(["git", "apply", "--reverse", "--check", patch], cwd=src_dir,
                           stderr=subprocess.DEVNULL).returncode:
             subprocess.run(["git", "apply", patch], cwd=src_dir, check=True)
+        # Append outside the original patch hunks to support existing AV2 checkouts.
+        for path, line in ((allcodecs, "extern const FFCodec ff_anygpu_solo_av2_dec_decoder;"),
+                           (makefile, "OBJS-$(CONFIG_ANYGPU_SOLO_AV2_DEC_DECODER) += libdav2d.o")):
+            source = path.read_text(encoding="utf-8")
+            if line not in source:
+                anchor = "extern const FFCodec ff_apng_encoder;" if path == allcodecs else "OBJS-$(CONFIG_APNG_ENCODER)"
+                pos = source.index("\n", source.index(anchor)) + 1
+                with path.open("w", encoding="utf-8", newline="\n") as out:
+                    out.write(source[:pos] + line + "\n" + source[pos:])
         for lib, files in {"libavcodec": ["anygpu_solo_av2_enc.c", "libdav2d.c"],
                            "libavformat": ["av2raw.c", "av2config.h"]}.items():
             for name in files:

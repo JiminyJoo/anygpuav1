@@ -218,20 +218,23 @@ Prebuilt Windows binaries (AV1 CLI, AV2 CLI, and OBS/FFmpeg/AviUtl2 plugins) and
 
 ---
 
-## Solo GPU AV2 (Experimental — Phase AV2-2)
+## Solo GPU AV2 (Experimental — Phase AV2-3)
 
-This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`.obu`)** encoder (`src/solo_av2*`, `tools/solo_av2*`). See [docs/solo-av2.md](docs/solo-av2.md) for full details.
+This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`.obu`)** encoder and decoder (`src/solo_av2*`, `tools/solo_av2*`). See [docs/solo-av2.md](docs/solo-av2.md) and [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) for full details.
 
-- **Conformance**: All 81 conditions × 648 encodes across 14 geometries (`16×16`–`1920×1088` + 4K `3840×2160`), Q 1–255, tool combinations, and tile grids pass **GPU recon == VideoLAN `dav2d --strict 1` bit-exact decode**, **RTX == Radeon `.obu` byte identity**, and **cooperative == sequential MSAC / 1-in-flight == 2-in-flight identity**.
+- **Conformance**: All 81 conditions × 648 encodes across 14 geometries (`16×16`–`1920×1088` + 4K `3840×2160`), Q 1–255, tool combinations, and tile grids—plus **all 81 GPU decode conditions × 1,636 frames on both RTX and Radeon**—pass **GPU recon == Vulkan Compute GPU decode == VideoLAN `dav2d --strict 1` bit-exact decode**, **RTX == Radeon `.obu` byte identity**, and **cooperative == sequential MSAC / 1-in-flight == 2-in-flight identity**.
 - **Measured 1080p60 / 8 Mbps Quality (Quality Default `--tools 191`, 2 Real-World Clips + Synthetic/Blind)**:
-  - Clip B: **VMAF 94.599 / PSNR-Y 37.449 dB / SSIM 0.99363** (BD-rate vs AV1 Phase 11: **−36.7% VMAF / −56.4% PSNR-Y / −21.5% SSIM**)
+  - Clip B: **VMAF 94.599 / PSNR-Y 37.449 dB / SSIM 0.99363** (Phase AV2-3 fixes PSNR-Y BD-rate vs AV2-1 from +1.13% to **−0.94%**; BD-rate vs AV1 Phase 11: **−36.7% VMAF / −56.4% PSNR-Y / −21.5% SSIM**)
   - Clip A: **VMAF 92.893 / PSNR-Y 34.087 dB / SSIM 0.97878** (BD-rate vs AV1 Phase 11: **−21.5% VMAF / −46.0% PSNR-Y / −11.5% SSIM**)
   - Synthetic & blind clips: Intra-in-P, GOLDEN 2nd reference, and parallel RD quantization beat AV1 Phase 11 across `pattern` (**−9.1% VMAF**), `zoom` (**−1.9% VMAF**), `motion` (**−43.8% VMAF**, <0.8% bitrate overshoot), and blind `fractal` (**−32.9% VMAF**).
-- **Speed & Real-Time Latency**:
-  - **RTX 5070 Ti (1080p8M)**: Full quality + 16×8 tiles (`--tools 191 --tiles 16x8`) hits **433.6 / 507.3 fps** (VMAF 94.18 / 91.06); fast preset (`--tools 199`) hits **732.2 / 936.8 fps** (**0 / 1,198 late** at 60 Hz, p99 4.1–4.5 ms).
-  - **AMD Radeon 2-CU iGPU (720p5M)**: Fast preset (`--tools 197`) hits **68.0 / 79.2 fps**, **0 / 718 late** at 720p30 (`16x8` + `--key-budget-pct 50`); use AV1 for strict 720p60 on 2-CU iGPUs.
+- **Speed & Real-Time Latency (Phase AV2-3)**:
+  - **RTX 5070 Ti (1080p8M)**: Full quality + 16×8 tiles (`--tools 191 --tiles 16x8`) hits **444.4 / 526.4 fps** (VMAF 94.32 / 91.03); fast preset (`--tools 199`) hits **732.2 / 936.8 fps** (**0 / 1,198 late** at 60 Hz).
+  - **AMD Radeon 2-CU iGPU (720p5M)**: Fast preset (`--tools 197`) hits **69.5 / 81.1 fps**, **0 / 718 late** at 720p30 (`16x8` + `--key-budget-pct 50`; 286/1,198 late at 720p60 — use AV1 for strict 720p60 on 2-CU iGPUs).
+- **Low-CPU Playback & Pure Vulkan Compute GPU AV2 Decoder**:
+  - Enabling NASM SIMD in `libdav2d` + GPU YUV texture presentation (default, 4 threads) cuts average 1080p60 playback CPU from **14.62% → 3.14% (~79% reduction, peak 6.63%)**.
+  - Also includes a **pure Vulkan 1.1 Compute AV2 decoder** (`src/solo_av2_dec.comp`, tile-parallel MSAC → IDCT → MC/Intra → Deblock → CDEF on GPU, **108.3 fps** at 1080p, **5.06%** avg CPU, selectable via `SOLO_AV2_DEC=gpu` with seamless automatic CPU fallback).
 - **Build**: Windows `pwsh -NoProfile -File tools/build_solo_av2.ps1`; Linux `bash tools/build_solo_av2.sh --snapshot-only`.
-- **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + `libdav2d` decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 dedicated OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
+- **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + GPU/SIMD AV2 decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 dedicated OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
 
 ---
 
