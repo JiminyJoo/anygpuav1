@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""Idempotently patch an external FFmpeg source tree to add ff_anygpu_solo_av1_encoder.
+"""Idempotently patch an external FFmpeg source tree to add Solo AV1 and optional AV2 support.
 Never run this against deps/FFmpeg; pass a separate working copy (e.g. build/ffmpeg-solo-src).
 """
 import pathlib
 import shutil
 import sys
+import subprocess
 
 
 def main() -> int:
+    av2 = "--av2" in sys.argv
+    if av2:
+        sys.argv.remove("--av2")
     if len(sys.argv) != 2:
-        print("usage: apply_ffmpeg_patch.py <ffmpeg-source-dir>", file=sys.stderr)
+        print("usage: apply_ffmpeg_patch.py <ffmpeg-source-dir> [--av2]", file=sys.stderr)
         return 2
     src_dir = pathlib.Path(sys.argv[1]).resolve()
     repo_root = pathlib.Path(__file__).resolve().parents[2]
     deps_ff = (repo_root / "deps" / "FFmpeg").resolve()
-    if src_dir == deps_ff:
+    if deps_ff.parent in src_dir.parents or src_dir == deps_ff.parent:
         print("ERROR: refusing to modify deps/FFmpeg in place; use a working copy!", file=sys.stderr)
         return 1
 
@@ -46,7 +50,18 @@ def main() -> int:
         with open(makefile, "w", encoding="utf-8", newline="\n") as f:
             f.write(mtext)
 
-    print(f"Patched FFmpeg tree at {src_dir} with anygpu_solo_av1 encoder.")
+    if av2:
+        here = pathlib.Path(__file__).resolve().parent
+        patch = str(here / "av2.patch")
+        if subprocess.run(["git", "apply", "--reverse", "--check", patch], cwd=src_dir,
+                          stderr=subprocess.DEVNULL).returncode:
+            subprocess.run(["git", "apply", patch], cwd=src_dir, check=True)
+        for lib, files in {"libavcodec": ["anygpu_solo_av2_enc.c", "libdav2d.c"],
+                           "libavformat": ["av2raw.c", "av2config.h"]}.items():
+            for name in files:
+                shutil.copy2(here / name, src_dir / lib / name)
+
+    print(f"Patched FFmpeg tree at {src_dir}: Solo AV1" + (" + Solo AV2 / dav2d" if av2 else ""))
     return 0
 
 

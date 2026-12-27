@@ -232,6 +232,7 @@ bash tools/build_obs_solo.sh
   - **RTX 5070 Ti（1080p8M）**: 画質維持＋16×8 タイル（`--tools 191 --tiles 16x8`）で **433.6 / 507.3 fps**（VMAF 94.18 / 91.06）、高速設定（`--tools 199`）で **732.2 / 936.8 fps**（60 Hz パイプ **0 / 1,198 late**、p99 4.1–4.5 ms）。
   - **AMD Radeon 2-CU 内蔵 GPU（720p5M）**: 高速設定（`--tools 197`）で **68.0 / 79.2 fps**、720p30（`16x8`＋`--key-budget-pct 50`）で **0 / 718 late**（720p60 は未達のため内蔵 GPU 60 fps 配信には AV1 版を推奨）。
 - **ビルド**: Windows は `pwsh -NoProfile -File tools/build_solo_av2.ps1`、Linux は `bash tools/build_solo_av2.sh --snapshot-only`。
+- **プラグイン統合 & ローカル再生**: AV2 共有 C-ABI コア（`src/solo_av2_api.h` / `src/solo_av2_core.cpp`）、**FFmpeg ネイティブ AV2 エンコーダ（`-c:v anygpu_solo_av2`）＋ `libdav2d` デコーダ＋`ffplay.exe` ローカル再生ランチャー（`tools/play_av2.cmd`）**、**AviUtl2 出力プラグイン（`anygpuav2_solo.auo2`）**、**OBS Studio 33 専用 OBU 録画プラグイン（`anygpuav2_solo.dll` + `record_av2.lua`）** を同梱しています。手順は [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
 
 ---
 

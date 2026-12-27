@@ -231,6 +231,7 @@ This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`
   - **RTX 5070 Ti (1080p8M)**: Full quality + 16×8 tiles (`--tools 191 --tiles 16x8`) hits **433.6 / 507.3 fps** (VMAF 94.18 / 91.06); fast preset (`--tools 199`) hits **732.2 / 936.8 fps** (**0 / 1,198 late** at 60 Hz, p99 4.1–4.5 ms).
   - **AMD Radeon 2-CU iGPU (720p5M)**: Fast preset (`--tools 197`) hits **68.0 / 79.2 fps**, **0 / 718 late** at 720p30 (`16x8` + `--key-budget-pct 50`); use AV1 for strict 720p60 on 2-CU iGPUs.
 - **Build**: Windows `pwsh -NoProfile -File tools/build_solo_av2.ps1`; Linux `bash tools/build_solo_av2.sh --snapshot-only`.
+- **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + `libdav2d` decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 dedicated OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
 
 ---
 

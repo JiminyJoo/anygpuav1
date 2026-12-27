@@ -7,4 +7,4 @@ cd "$(dirname "$0")/.."
 mkdir -p build
 python3 tools/solo_av2_tables.py "$@"
 "${CXX:-g++}" -std=c++17 -O3 -Wall -Wextra -Werror ${VULKAN_SDK:+-isystem "$VULKAN_SDK/include"} \
-    tools/solo_av2.cpp -o build/solo_av2 ${VULKAN_SDK:+-L"$VULKAN_SDK/lib"} -lvulkan -pthread
+    tools/solo_av2.cpp -o build/solo_av2 ${VULKAN_SDK:+-L"$VULKAN_SDK/lib"} -lvulkan -ldl -pthread

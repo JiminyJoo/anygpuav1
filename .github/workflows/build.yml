@@ -25,6 +25,8 @@ jobs:
         run: bash tools/build_solo_core.sh
       - name: Generate AV2 tables & compile/validate SPIR-V + CLI
         run: bash tools/build_solo_av2.sh --snapshot-only
+      - name: Build shared AV2 C-ABI core library
+        run: bash tools/build_solo_av2_core.sh
       - name: Check bash script syntax & Python imports
         run: |
           for s in tools/*.sh; do

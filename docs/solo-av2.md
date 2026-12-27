@@ -2,7 +2,7 @@
 
 AV2 v1.0 の Section 5 OBU を Vulkan 1.1 の計算シェーダで生成する単体エンコーダ。8 bit 4:2:0、Main プロファイルの I・P フレームに対応する。CPU が I420 の入出力と 1 フレームにつき 1 回の投入を担当し、符号化の判断、再構成、フィルタ、エントロピー符号化、OBU の組立てはすべて GPU で行う。AV1 版とはファイルもバイナリも分かれている。
 
-[AV2-2 の測定結果](../results/solo-av2-phase2/report.md)・[比較実験](../results/solo-av2-phase2/experiments.md)・[AV2-1 の測定結果](../results/solo-av2-phase1/report.md)・[第三者表示](solo-av2-notices.md)
+[再生とプラグインの使い方](solo-av2-integrations.md)・[AV2-2 の測定結果](../results/solo-av2-phase2/report.md)・[比較実験](../results/solo-av2-phase2/experiments.md)・[AV2-1 の測定結果](../results/solo-av2-phase1/report.md)・[第三者表示](solo-av2-notices.md)
 
 ## ビルド
 
