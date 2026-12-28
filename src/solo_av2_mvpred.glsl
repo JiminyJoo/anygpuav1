@@ -10,7 +10,7 @@ void addCandidate(ivec2 v){
     }
     cand[candCount++]=v;
 }
-void addSpatial(uvec2 c){if(candCount<6u && (a[BLK+cellIndex(c)]&(BLK_INTER|BLK_GOLD))==BLK_INTER)addCandidate(unpackMv(a[MV+cellIndex(c)]));}
+void addSpatial(uvec2 c){if(candCount<6u && (blockAt(c)&(BLK_INTER|BLK_GOLD))==BLK_INTER)addCandidate(unpackMv(motionAt(c)));}
 void buildCandidates(uvec2 c,uint n,uvec4 tile){
     bool left=c.x>tile.x,top=c.y>tile.y,edge=(c.y&7u)==0u;
     uint r=c.x+n-1u,b=c.y+n-1u;
@@ -32,7 +32,7 @@ void buildCandidates(uvec2 c,uint n,uvec4 tile){
         if(fb==0u || fb!=nb)addSpatial(uvec2(c.x-2u,c.y));
     }
     // Clamp to the picture surroundings; positions in 4-pixel units.
-    ivec2 lo=-(ci*2+ni*2+4)*32,hi=(ivec2(CW,CH)*2-ci*2+4)*32;
+    ivec2 lo=-(ci*2+ni*2+4)*32,hi=((ivec2(CW,CH)-ci)*2+4)*32;
     for(uint i=0u;i<candCount;i++)cand[i]=clamp(cand[i],lo,hi);
     if(candCount<6u){
         addCandidate(ivec2(0));
@@ -61,9 +61,9 @@ void predictMotion(){
     // Their projected candidates for LAST are zero, already supplied by GMV.
     if((blockAt(c)&(BLK_GOLD|BLK_INTER))!=BLK_INTER){a[PRED+id]=P_GLOBAL;return;}
     candCount=0u;candSteps=0u;
-    uint n=1u<<blkSize(a[BLK+cellIndex(c)]);
+    uint n=1u<<blkSize(blockAt(c));
     buildCandidates(c,n,tileAt(c));
-    ivec2 v=unpackMv(a[MV+cellIndex(c)]);
+    ivec2 v=unpackMv(motionAt(c));
     uint word=P_NEW,diff=0u,best=0xffffffffu;
     if(v==ivec2(0)){word=P_GLOBAL;best=3u;}
     for(uint i=0u;i<=MAX_DRL;i++){

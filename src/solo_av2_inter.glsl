@@ -3,7 +3,8 @@
 // Y 32x32, U 16x16, V 16x16; lanes 0..31 own luma lines, 32..47 U, 48..63 V.
 const uint TX=STAGE==S_INTER?1u:0u;
 shared int tWork[TX*3072u+1u];                     // filtered pairs, later residual (0..) and levels (1536..)
-shared int tPred[TX*1536u+1u];
+shared uint tPred[TX*384u+1u];
+int predicted(uint i){return int(tPred[i>>2]>>(8u*(i&3u)))&255;}
 shared uint tSize[TX*16u+1u],tOwner[TX*16u+1u],tMv[TX*16u+1u];
 // Per block and plane: last position + 1, bits, squared errors, coded flag.
 shared uint tEob[TX*48u+1u],tBits[TX*48u+1u],tErrPred[TX*48u+1u],tErrRec[TX*48u+1u],tCoded[TX*48u+1u];
@@ -32,10 +33,12 @@ int midPair(uint p0,uint p1,uint p2,uint p3,uint p4,uint p5,int t[6]){
 // Gain in 1/256 squared steps relative to dropping the coefficient.
 // Compare nearest and one smaller magnitude, with an extra significance
 // cost at high frequencies. Saturate large gains before the prefix sum.
-int rdLevel(int f,int dq,int d,out int gain){
+int rdLevel(int f,int dq,int d,bool uv,out int gain){
     int v=abs(f)>>7,mag=(v+dq/2)/dq;
     int frac=((v-mag*dq)*256)/dq;
-    int weight=20+3*min(d,12);
+    // Chroma has its own skip and significance contexts; charge more
+    // for weak chroma levels before spending bits on their runs.
+    int weight=(uv?46:20)+3*min(d,12);
     int bits=int(levelBits(mag)),lower=mag>1?int(levelBits(mag-1)):0;
     if(mag>0 && 256+2*frac<((bits-lower)*weight>>3)){
         mag--;frac+=256;bits=lower;
@@ -82,7 +85,7 @@ void codeResidual(int dq,uvec2 cell){
             if(tLive[b]==0u)continue;
             int n=(q==0u?8:4)<<tSize[c],xx=int(x)&(n-1),yy=int(y)&(n-1);
             uint idx=uint(scanIndex(xx,yy,n));
-            int gain,l=rdLevel(tWork[T_LEV+i],dq,xx+yy,gain);
+            int gain,l=rdLevel(tWork[T_LEV+i],dq,xx+yy,q!=0u,gain);
             tWork[T_LEV+i]=l;
             tWork[gainStart(c,q)+idx]=gain;
             if(l!=0)atomicMax(tEob[b],idx+1u);
@@ -126,7 +129,7 @@ void codeResidual(int dq,uvec2 cell){
         int s=DCT_SHIFT[lg-2u].y;
         uvec2 o=cell*unit+uvec2(line,at);
         INVERSE(lg,tWork[i+k*w],
-            int v=clamp(tPred[i+k*w]+((dctLine[k]+((1<<s)>>1))>>s),0,255);
+            int v=clamp(predicted(i+k*w)+((dctLine[k]+((1<<s)>>1))>>s),0,255);
             int d=v-pixel(F_SRC,pl,o.x,o.y+k);
             tWork[i+k*w]=v;err+=uint(d*d);
         )
@@ -145,7 +148,7 @@ void predictInter(uint lane,uvec2 cell){
             uint pl=planeOf(i),r=i-regionOffset(pl),w=regionWidth(pl);
             uvec2 o=cell*(pl==0u?8u:4u)+uvec2(r%w,r/w);
             uint v=a[pixelWord(refFrame(),pl,o.x,o.y)];
-            for(uint j=0u;j<4u;j++)tPred[i+j]=int((v>>(8u*j))&255u);
+            tPred[i>>2]=v;
         }
         barrier();
         return;
@@ -178,27 +181,31 @@ void predictInter(uint lane,uvec2 cell){
         }
     }
     barrier();
-    // Vertical filter, one pair of columns per task.
-    for(uint t=lane;t<128u;t+=GX){
-        bool luma=t<64u;
-        uint r=luma?t:t-64u,k=luma?r>>2:r>>1,h=luma?r&3u:r&1u,c=k&15u,pl=luma?0u:1u+(k>>4),n=luma?8u:4u,w=regionWidth(pl);
+    // A lane owns four columns. Two packed horizontal pairs make a row.
+    // Slide the six-tap window through registers, with no indexed local array.
+    {
+        bool luma=lane<32u;
+        uint k=luma?lane>>1:lane-32u,c=k&15u,pl=luma?0u:1u+(k>>4);
+        uint n=luma?8u:4u,w=regionWidth(pl),h=luma?(lane&1u)*2u:0u;
         int vy=unpackMv(tMv[c]).y;
         uint f=luma?uint(vy&7)*2u:uint(vy&15)+(tSize[c]==0u?16u:0u);
-        uint from=luma?k*52u+h:832u+k*18u+h,step_=n/2u;
-        uint o=regionOffset(pl)+((c>>2)*w+(c&3u))*n+(h&1u)+(h&2u)*2u;
-        ivec2 col[13];
-        for(uint i=0u;i<n+5u;i++){int x=tWork[from+i*step_];col[i]=ivec2(bitfieldExtract(x,0,16),x>>16);}
-        if((luma?vy&7:vy&15)==0)for(uint y=0u;y<n;y++){
-            ivec2 p=clamp((col[y+2u]*64+512)>>10,0,255);
-            tPred[o+y*w]=p.x;tPred[o+y*w+2u]=p.y;
-        }else{
-            int t6[6];
-            for(uint i=0u;i<6u;i++)t6[i]=tap(f,i+1u);
-            for(uint y=0u;y<n;y++){
-                ivec2 p=col[y]*t6[0]+col[y+1u]*t6[1]+col[y+2u]*t6[2]+col[y+3u]*t6[3]+col[y+4u]*t6[4]+col[y+5u]*t6[5];
-                p=clamp((p+512)>>10,0,255);
-                tPred[o+y*w]=p.x;tPred[o+y*w+2u]=p.y;
+        uint from=luma?k*52u+h:832u+k*18u,step_=n/2u;
+        uint o=(regionOffset(pl)+((c>>2)*w+(c&3u))*n+2u*h)/4u;
+        int t6[6];
+        for(uint i=0u;i<6u;i++)t6[i]=tap(f,i+1u);
+        ivec4 a0=ivec4(0),a1=a0,a2=a0,a3=a0,a4=a0;
+        bool direct=(f&15u)==0u;
+        for(uint i=direct?2u:0u;i<(direct?n+2u:n+5u);i++){
+            uint addr=from+i*step_;
+            ivec2 row=ivec2(tWork[addr],tWork[addr+1u]);
+            ivec4 v=ivec4(bitfieldExtract(row,0,16),row>>16);
+            if(direct || i>=5u){
+                ivec4 q=direct?v*64:a0*t6[0]+a1*t6[1]+a2*t6[2]+a3*t6[3]+a4*t6[4]+v*t6[5];
+                uvec4 z=uvec4(clamp((q+512)>>10,0,255));
+                tPred[o]=z.x|(z.y<<8)|(z.z<<16)|(z.w<<24);
+                o+=w/4u;
             }
+            a0=a1;a1=a2;a2=a3;a3=a4;a4=v;
         }
     }
     barrier();
@@ -225,7 +232,7 @@ void codeInter(){
         uvec2 o=cell*(pl==0u?8u:4u);
         uint word=a[pixelWord(F_SRC,pl,o.x+x,o.y+y)];
         for(uint k=0u;k<4u;k++){
-            int d=int((word>>(8u*k))&255u)-tPred[i+k];
+            int d=int((word>>(8u*k))&255u)-predicted(i+k);
             tWork[i+k]=d;err+=uint(d*d);
         }
         if(err!=0u)atomicAdd(tErrPred[blockOf(pl,x,y)*3u+pl],err);
@@ -251,9 +258,9 @@ void codeInter(){
             if(tGold[b]==0u)continue;
             uvec2 o=cell*(pl==0u?8u:4u);
             uint at=pixelWord(F_SRC,pl,o.x+x,o.y+y),v=a[at+F_GOLD*FRAME_WORDS],err=0u;
+            tPred[t]=v;
             for(uint k=0u;k<4u;k++){
-                tPred[i+k]=int((v>>(8u*k))&255u);
-                int d=int((a[at]>>(8u*k))&255u)-tPred[i+k];tWork[i+k]=d;err+=uint(d*d);
+                int d=int((a[at]>>(8u*k))&255u)-predicted(i+k);tWork[i+k]=d;err+=uint(d*d);
             }
             atomicAdd(tErrPred[b*3u+pl],err);
         }
@@ -279,7 +286,8 @@ void codeInter(){
         uint i=t*4u,q=planeOf(i),r=i-regionOffset(q),x=r%regionWidth(q),y=r/regionWidth(q),word=0u;
         uvec2 o=cell*(q==0u?8u:4u)+uvec2(x,y);
         bool coded=tCoded[blockOf(q,x,y)*3u+q]!=0u;
-        for(uint k=0u;k<4u;k++)word|=uint(coded?tWork[i+k]:tPred[i+k])<<(8u*k);
+        word=tPred[t];
+        if(coded)word=uint(tWork[i])|(uint(tWork[i+1u])<<8)|(uint(tWork[i+2u])<<16)|(uint(tWork[i+3u])<<24);
         a[pixelWord(F_REC,q,o.x,o.y)]=word;
         if(coded){
             uint l=levelWord(q,o.x,o.y);

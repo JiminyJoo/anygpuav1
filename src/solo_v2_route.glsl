@@ -198,7 +198,7 @@ uint checkerSad(ivec2 xy,ivec2 v,uint refBase){
         [[unroll]] for(uint k=0;k<2;k++){
             uint pred=c0*((above[k]>>e)&0xff00ffu)+c1*((aboveNext[k]>>e)&0xff00ffu)
                      +c2*((row[k]>>e)&0xff00ffu)+c3*((next[k]>>e)&0xff00ffu);
-            sad+=diffPair(((pred+0x80008u)>>4)&0xff00ffu,(src[org+(j-1)*(p.w/4)+k]>>e)&0xff00ffu);
+            sad+=diffPair(((pred+0x80008u)>>4)&0xff00ffu,(SOURCE_WORD(org+(j-1)*(p.w/4)+k)>>e)&0xff00ffu);
         }
     }
     return (sad&65535)+(sad>>16);

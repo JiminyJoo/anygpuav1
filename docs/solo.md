@@ -1,5 +1,30 @@
 # Solo 実験版 — Vulkan Compute だけで AV1 を生成
 
+## Phase 12 の入力形式
+
+`SOLO_BIT_DEPTH` は 8 / 10、`SOLO_CHROMA` は 420 / 422 / 444。省略時は従来どおり 8-bit 4:2:0。色は BT.709 limited SDR。10-bit 入力でも HDR メタデータの生成やトーンマッピングは行わない。
+
+| サンプリング | AV1 プロファイル | 8-bit | 10-bit | 色差面のサイズ |
+|---|---|---|---|---|
+| 4:2:0 | Main | I420 | I010、P010 | 幅と高さが半分 |
+| 4:2:2 | Professional | I422 | I210 | 幅が半分 |
+| 4:4:4 | High | I444 | I410 | 輝度面と同じ |
+
+```powershell
+$env:SOLO_BIT_DEPTH='10'
+$env:SOLO_CHROMA='422'
+$env:SOLO_FLAGS='8356593575'
+$env:SOLO_KBPS='8000'
+.\build\solo.exe input.i210 out.ivf 1920 1080 180 0 160 run 64 1 120 56
+Remove-Item Env:SOLO_BIT_DEPTH, Env:SOLO_CHROMA, Env:SOLO_FLAGS, Env:SOLO_KBPS
+```
+
+- 平面入力は Y、U、V の順で行パディングなし。10-bit はリトルエンディアン 16-bit の下位 10 ビットを使う。`SOLO_P010=1` では 10-bit 4:2:0 の上位 10 ビットを使い、Y の後に UV 交互の面を読む。trace が 1 のとき `run.blocks` は常に同一深度・同一サンプリングの平面形式。
+- 幅は 64～1920 の 64 の倍数。高さは 8～1088。新しい 5 形式では偶数高に対応し、8 の倍数以外では末尾の行を複製して符号化し、表示高を保持して CDEF を無効にする。従来経路の高さは 8 の倍数。
+- 8-bit 4:2:0 は従来の SPIR-V とテーブルを使用。ほかの形式には `solo_v2_ext.spv` と `av1_tables_v2_ext.bin` が必要。Vulkan 1.1 の単一ストレージバッファに作業用 328 MiB を確保し、さらに入力・転送用メモリを使う。フィルター付き単一参照の v2 設定を使い、既定は Phase 11。旧経路専用の手動フラグには対応しない。
+- 拡張経路は動き探索の輝度を 8-bit に正規化し、予測・変換・再構成・ループフィルターは出力深度で処理する。輝度のイントラ判定は 7 モードの SAD、色差イントラは DC、CDEF は主方向のみ。4:2:2 は 4×8、8×16、16×32 の色差変換を使う。10-bit 量子化表と矩形スキャンは同梱済みの `tools/solo_tables.json` から生成する。
+- `python tools/solo_phase12.py conformance` で両 GPU の復号一致を検証できる。画質・速度の比較条件と制約は [Phase 12 測定結果](../results/solo-phase12/report.md) を参照。
+
 ## Phase 11 の推奨設定（画質・速度両立の主力）
 
 主力フラグは **`SOLO_FLAGS=8356593575`**（Phase 10 の `4061626279` + bit 32）。bit 32 はこの組合せでだけ使える。[測定結果](../results/solo-phase11/report.md)、[実験記録](../results/solo-phase11/experiments.md)

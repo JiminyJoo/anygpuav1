@@ -10,6 +10,7 @@ speed1, rtx_1080p_16x8, pipe, pipe_variants) need an otherwise idle machine; the
 """
 import argparse
 import concurrent.futures as futures
+import hashlib
 import json
 import os
 import pathlib
@@ -114,7 +115,7 @@ def decode(obu, yuv):
 
 
 def proof(work, yuv, w, h, frames, gpu, *extra, validate=True):
-    """Encodes with the validation layer; GPU reconstruction = strict decode. Returns (stream hash, keys)."""
+    """Compare both GPUs' execution paths to strict decode, including individual frame hashes."""
     work.mkdir(parents=True, exist_ok=True)
     obu, recon, dec = work / "s.obu", work / "recon.yuv", work / "dec.yuv"
     r = encode(yuv, obu, w, h, frames, gpu, "--recon", recon, "--quiet", *(["--validate"] if validate else []), *extra)
@@ -122,9 +123,15 @@ def proof(work, yuv, w, h, frames, gpu, *extra, validate=True):
         raise RuntimeError(r.stderr[-800:])
     keys = structure(obu, frames)
     decode(obu, dec)
-    if recon.stat().st_size != w * h * 3 // 2 * frames or sha(recon) != sha(dec):
-        raise RuntimeError(f"{w}x{h} gpu {gpu} {extra}: reconstruction differs from dav2d")
-    out = sha(obu), keys, sha(dec), obu.stat().st_size
+    def frame_hashes(path):
+        size = w * h * 3 // 2
+        if path.stat().st_size != size * frames:
+            raise RuntimeError(f"{path}: incorrect decoded size")
+        with path.open("rb") as stream:
+            return [hashlib.sha256(stream.read(size)).hexdigest() for _ in range(frames)]
+
+    pixels = frame_hashes(dec)
+    out = sha(obu), keys, sha(dec), obu.stat().st_size, pixels
     # A GPU rejection must fail the run. Do not accept CPU replay as GPU proof.
     gpu_yuv = work / "gpu.yuv"
     env = dict(os.environ, SOLO_AV2_GPU=str(gpu), SOLO_AV2_REQUIRE_GPU="1", SOLO_AV2_VALIDATE="1")
@@ -133,8 +140,12 @@ def proof(work, yuv, w, h, frames, gpu, *extra, validate=True):
     r = run([ROOT / f"build/ffmpeg-solo/ffmpeg{EXE}", "-v", "error", "-xerror",
              "-c:v", "anygpu_solo_av2_dec", "-i", obu, "-fps_mode", "passthrough",
              "-c:v", "rawvideo", "-f", "rawvideo", "-y", gpu_yuv], env=env)
-    if r.stderr.strip() or sha(gpu_yuv) != out[2]:
-        raise RuntimeError(f"GPU decoder {gpu} differs at {w}x{h} {extra}: {r.stderr[-800:]}")
+    if r.stderr.strip():
+        raise RuntimeError(f"GPU decoder {gpu} diagnostics at {w}x{h} {extra}: {r.stderr[-2000:]}")
+    for file in (recon, gpu_yuv):
+        for i, (expected, actual) in enumerate(zip(pixels, frame_hashes(file))):
+            if expected != actual:
+                raise RuntimeError(f"{file} frame {i} differs from dav2d at {w}x{h} {extra}")
     for path in (("--scalar-range",), ("--low-latency",), ("--scalar-range", "--low-latency")):
         r = encode(yuv, work / "alternate.obu", w, h, frames, gpu, "--quiet", *extra, *path)
         if r.stderr.strip() or sha(work / "alternate.obu") != out[0]:
@@ -171,10 +182,11 @@ def matrix(label, cases):
     rows = {(n, d): devices[d][n] for n in cases for d in GPU}
     out = {}
     for name, (_, w, h, frames, extra) in cases.items():
-        (a, keys, pixels, size), b = rows[name, 0], rows[name, 1]
+        (a, keys, pixels, size, hashes), b = rows[name, 0], rows[name, 1]
         expect(rows[name, 0] == b, f"{label} {name}: {w}x{h} {' '.join(map(str, extra))} RTX = Radeon, recon = dav2d, {keys} key, {a[:12]}")
         out[name] = {"size": [w, h], "frames": frames, "options": " ".join(map(str, extra)), "bytes": size, "key_frames": keys,
                      "obu_sha256": a, "yuv_sha256": pixels, "vulkan_decode_sha256": pixels, "gpus": list(GPU.values()), "validation_messages": 0,
+                     "frame_sha256": hashes,
                      "identical_modes": ["cooperative-2", "scalar-2", "cooperative-1", "scalar-1"]}
     return out
 
@@ -470,7 +482,7 @@ def read_unit(stream):
             return total
 
 
-def pipe(extended=False):
+def pipe(extended=False, *, configurations=None):
     """Raw frames sent at a fixed rate through OS pipes; latency from the scheduled send to the complete unit.
 
     Test 720p at both 60 Hz and 30 Hz on the integrated GPU."""
@@ -483,6 +495,8 @@ def pipe(extended=False):
         cases = [(1, 720, 5000, 30, mask, grid, pct) for mask, grid, pct in (
             (197, "16x8", 100), (196, "16x8", 100), (196, "8x8", 100), (197, "16x8", 50))]
         cases.extend((1, 720, 5000, 60, 197, "16x8", pct) for pct in (100, 50))
+    if configurations is not None:
+        cases = configurations
     for dev, h, kbps, hz, mask, grid, pct in cases:
         extra = ["--tiles", grid, "--key-budget-pct", str(pct)] if grid else []
         frames = 600 if hz == 60 else 360

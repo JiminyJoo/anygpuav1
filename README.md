@@ -16,13 +16,14 @@
 - **完全 GPU 単体エンコード（ゼロ先読み・超低遅延）**:
   - 入力転送・縮小・動き探索（ME）・変換/量子化・イントラ予測・ループフィルタ（DLF / CDEF）・適応確率エントロピー符号化（レンジコーダ）・OBU パックまでを **1 フレーム 1 Submit** で GPU 上に完結。
   - ホスト CPU はフレーム入出力と Vulkan コマンド投入のみ（RTX 5070 Ti 1080p60 時 CPU 負荷 **0.35 ms/frame 未満**）。
-- **AV1 仕様準拠（8-bit 4:2:0 Main Profile / Level 5.0）**:
-  - 64×64 / 32×32 / 16×16 / 8×8 パーティション、32×32〜4×4 DCT/ADST、LAST＋GOLDEN 時間外挿探索、`EIGHTTAP_REGULAR` 8 タップ 1/4 画素補間、輝度 7 モード・色差 5 モードイントラ、DLF + CDEF、GPU-MCU 間接ディスパッチ＋整数 MLP 判定（Jev v2）、Wave32/Wave64 並列化、マルチシンボル適応 CDF レンジ符号化を実装。
-  - 出力ストリームは `libdav1d`・`libaom-av1` 復号および GPU 再構成画素と **完全一致（ビット決定性・GPU 間 IVF バイト一致）** を検証済み。
+- **AV1 仕様準拠（8/10-bit・4:2:0 / 4:2:2 / 4:4:4、Main / High / Professional Profile）**:
+  - Phase 12 より **全 6 画素形式**（`8/10-bit 4:2:0`・`8/10-bit 4:2:2`・`8/10-bit 4:4:4`）に対応（拡張形式は専用 SPIR-V `solo_v2_ext.spv` で分離し、既存 8-bit 4:2:0 の出力と速度を完全維持）。
+  - 64×64 / 32×32 / 16×16 / 8×8 パーティション、32×32〜4×4 DCT/ADST（4:2:2 は矩形色差変換）、LAST＋GOLDEN 時間外挿探索、`EIGHTTAP_REGULAR` / `SHARP` 8 タップ 1/4 画素補間、輝度 7 モード・色差 5 モードイントラ、DLF + CDEF、GPU-MCU 間接ディスパッチ＋整数 MLP 判定（Jev v2）、Wave32/Wave64 並列化、マルチシンボル適応 CDF レンジ符号化を実装。
+  - 全 6 形式とも `libdav1d`・`libaom-av1` 復号および GPU 再構成画素と **完全一致（ビット決定性・GPU 間 IVF バイト一致）** を検証済み。
 - **実用アプリケーション統合**:
-  - **OBS Studio プラグイン** (`anygpuav1_solo.dll` / `libanygpuav1_solo.so`)
-  - **FFmpeg ネイティブエンコーダ** (`-c:v anygpu_solo_av1`)
-  - **AviUtl ExEdit2 出力プラグイン** (`anygpuav1_solo.auo2`)
+  - **OBS Studio プラグイン** (`anygpuav1_solo.dll` / `libanygpuav1_solo.so` — `I420`/`NV12`/`P010`/`I422`/`I444` 対応)
+  - **FFmpeg ネイティブエンコーダ** (`-c:v anygpu_solo_av1` — 8/10-bit 4:2:0/4:2:2/4:4:4 全対応)
+  - **AviUtl ExEdit2 出力プラグイン** (`anygpuav1_solo.auo2` — `PA64` 16-bit 入力からの 10-bit 出力対応)
 
 ---
 
@@ -219,21 +220,21 @@ bash tools/build_obs_solo.sh
 
 ---
 
-## Solo GPU AV2（実験版 — Phase AV2-3）
+## Solo GPU AV2（実験版 — Phase AV2-4）
 
 本リポジトリには、**AV2 v1.0（`.obu`）** を専用ハードウェアエンコーダなしで純 Vulkan 1.1 Compute シェーダ単体から生成・復号する独立コーデック（`src/solo_av2*` / `tools/solo_av2*`）も含まれています。詳細は [docs/solo-av2.md](docs/solo-av2.md) および [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
 
 - **適合性検証**: 14 解像度（`16×16`〜`1920×1088` ＋ 4K `3840×2160`）・Q 1〜255・ツール組合せ・タイル構成の全 81 条件 × 計 648 回符号化および **GPU 復号全 81 条件 × 各 1,636 枚**で、**GPU 再構成 = 純 Vulkan Compute GPU 復号 = VideoLAN `dav2d --strict 1` 厳密復号**、**RTX / Radeon 間の `.obu` バイト一致**、および**協調 MSAC = 逐次 MSAC / 1 枚 = 2 枚投入の一致**を確認済み。
-- **1080p60・8 Mbps 実測（画質優先 `--tools 191`、実写 2 種 180 枚＋合成/未見素材）**:
-  - 実写 B: **VMAF 94.599 / PSNR-Y 37.449 dB / SSIM 0.99363**（AV2-3 で AV2-1 比 PSNR-Y BD-rate も +1.13% → **−0.94%** へ改善；対 AV1 Phase 11 BD-rate: VMAF **−36.7%** / PSNR-Y **−56.4%** / SSIM **−21.5%**）
-  - 実写 A: **VMAF 92.893 / PSNR-Y 34.087 dB / SSIM 0.97878**（対 AV1 Phase 11 BD-rate: VMAF **−21.5%** / PSNR-Y **−46.0%** / SSIM **−11.5%**）
-  - 合成・未見素材: P 内イントラ・GOLDEN 第 2 参照・並列 RD 量子化により、`pattern`（**−9.1% VMAF**）・`zoom`（**−1.9% VMAF**）・`motion`（**−43.8% VMAF**、レート超過 0.7% 以内）・未見 `fractal`（**−32.9% VMAF**）のすべてで AV1 Phase 11 を上回りました。
-- **速度 & リアルタイム性（Phase AV2-3）**:
-  - **RTX 5070 Ti（1080p8M）**: 画質維持＋16×8 タイル（`--tools 191 --tiles 16x8`）で **444.4 / 526.4 fps**（VMAF 94.32 / 91.03）、高速設定（`--tools 199`）で **732.2 / 936.8 fps**（60 Hz パイプ **0 / 1,198 late**）。
-  - **AMD Radeon 2-CU 内蔵 GPU（720p5M）**: 高速設定（`--tools 197`）で **69.5 / 81.1 fps**、720p30（`16x8`＋`--key-budget-pct 50`）で **0 / 718 late**（720p60 は 286/1,198 遅れのため内蔵 GPU 60 fps 配信には AV1 版を推奨）。
+- **1080p60・8 Mbps 実測（画質優先 `--tools 191`、Phase AV2-4）**:
+  - 既知・未見 7 素材すべてで対 AV2-2 / 対 AV2-3 の VMAF・SSIM BD-rate が改善（7 素材平均 対 AV2-2 **−3.87% VMAF** / 対 AV2-3 **−3.28% VMAF**）。
+  - 実写 B: **VMAF 94.801 / PSNR-Y 37.528 dB**（対 AV2-2: −3.09% VMAF / −2.76% PSNR-Y / −5.83% SSIM、対 AV1 Phase 11 からさらに大幅向上）
+  - 実写 A・合成・未見素材: `captureA`（対 AV2-3 −1.66% VMAF）、`motion`（−3.81%）、`zoom`（−3.54%）、`fractal`（−3.46%）、`grain`（−9.61%）に加え、新規未見 `fractal2` / `grain2` でも VMAF/PSNR-Y が向上。
+- **速度 & リアルタイム性（Phase AV2-4）**:
+  - **RTX 5070 Ti（1080p8M）**: 画質維持＋16×8 タイル（`--tools 191 --tiles 16x8`）で同日交互比較 **+11.9〜+13.9% 高速化**（409–494 fps / VMAF 94.39・91.51）、60 Hz パイプ **0 / 1,198 late**（p99 5.2–5.8 ms）。高速設定（`--tools 199`）は 732 / 937 fps 級。
+  - **AMD Radeon 2-CU 内蔵 GPU（720p5M）**: 高速設定（`--tools 197`）で **87.6 / 106.9 fps**（AV2-3 比 **+26〜+32% 高速化**）、720p30（`16x8`＋`--key-budget-pct 50`）で **0 / 718 late**、720p60 超過も 286 → 115 / 1,198 件へ半減以下（厳密 0-late の内蔵 GPU 60 fps 配信には AV1 版を推奨）。
 - **低 CPU 再生 & 純 Vulkan Compute GPU AV2 デコーダ**:
-  - 1080p60・8 Mbps 実ウィンドウ再生で、NASM SIMD 有効化 `libdav2d`＋GPU YUV 表示（既定・4 スレッド）により平均 CPU 使用率を **14.62% → 3.14%（約 79% 削減、ピーク 6.63%）** へ低減。
-  - さらにエントロピー復号（MSAC）〜IDCT〜動き補償/イントラ〜デブロック〜CDEF を GPU 上で完結させる **純 Vulkan 1.1 Compute AV2 デコーダ**（`src/solo_av2_dec.comp`、1080p **108.3 fps**・平均 CPU **5.06%**、`SOLO_AV2_DEC=gpu` で切替可・未対応フレームは自動 CPU フォールバック）も同梱しています。
+  - 1080p60・8 Mbps 実ウィンドウ再生で、NASM SIMD 有効化 `libdav2d`＋GPU YUV 表示（既定・4 スレッド）により平均 CPU 使用率を旧版 14.62% → **3.1〜3.6%（約 75〜79% 削減）** へ低減。
+  - さらにエントロピー復号（MSAC）〜IDCT〜動き補償/イントラ〜デブロック〜CDEF を GPU 上で完結させる **純 Vulkan 1.1 Compute AV2 デコーダ**（`src/solo_av2_dec.comp`、FFmpeg 経由 **151.6 fps** / C-API 非同期 2 枚投入 **208.9 fps**・再生平均 CPU **4.84%**、`SOLO_AV2_DEC=gpu` で切替可・未対応フレームは自動 CPU フォールバック）も同梱しています。
 - **ビルド**: Windows は `pwsh -NoProfile -File tools/build_solo_av2.ps1`、Linux は `bash tools/build_solo_av2.sh --snapshot-only`。
 - **プラグイン統合 & ローカル再生**: AV2 共有 C-ABI コア（`src/solo_av2_api.h` / `src/solo_av2_core.cpp`）、**FFmpeg ネイティブ AV2 エンコーダ（`-c:v anygpu_solo_av2`）＋GPU/SIMD デコーダ＋`ffplay.exe` ローカル再生ランチャー（`tools/play_av2.cmd`）**、**AviUtl2 出力プラグイン（`anygpuav2_solo.auo2`）**、**OBS Studio 33 専用 OBU 録画プラグイン（`anygpuav2_solo.dll` + `record_av2.lua`）** を同梱しています。手順は [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) を参照してください。
 

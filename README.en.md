@@ -16,13 +16,14 @@ Any GPU capable of Vulkan Compute—including older generations without hardware
 - **100% GPU Compute Pipeline (Zero Lookahead, Ultra-Low Latency)**:
   - Upload, downsampling pyramid, motion estimation (ME), transform/quantization, intra prediction, loop filters (DLF + CDEF), adaptive multi-symbol range coding, and OBU packing all run in a **single Vulkan submission per frame**.
   - The host CPU only handles frame I/O and Vulkan command submission (**< 0.35 ms/frame** CPU time at 1080p60 on RTX 5070 Ti).
-- **Spec-Compliant AV1 (8-bit 4:2:0 Main Profile / Level 5.0)**:
-  - 64×64 / 32×32 / 16×16 / 8×8 partitions, 32×32 down to 4×4 DCT/ADST transforms, LAST + temporal-projected GOLDEN search, 8-tap `EIGHTTAP_REGULAR` quarter-pel interpolation, 7-mode luma & 5-mode chroma intra prediction, DLF + Wave32/Wave64 CDEF, GPU-MCU indirect dispatch with integer MLP routing (`Jev v2`), cooperative range coding, and adaptive CDFs.
-  - Verified **bit-exact** across `libdav1d`, `libaom-av1`, internal GPU reconstruction, and cross-vendor GPUs (identical IVF output bytes).
+- **Spec-Compliant AV1 (8/10-bit, 4:2:0 / 4:2:2 / 4:4:4, Main / High / Professional Profiles)**:
+  - Phase 12 adds all **6 pixel formats** (`8/10-bit 4:2:0`, `8/10-bit 4:2:2`, `8/10-bit 4:4:4`) via a dedicated companion SPIR-V (`solo_v2_ext.spv`), keeping the existing 8-bit 4:2:0 shaders byte-identical and at full speed.
+  - 64×64 / 32×32 / 16×16 / 8×8 partitions, 32×32 down to 4×4 DCT/ADST (plus rectangular chroma transforms for 4:2:2), LAST + temporal-projected GOLDEN search, 8-tap `EIGHTTAP_REGULAR`/`SHARP` quarter-pel interpolation, 7-mode luma & 5-mode chroma intra prediction, DLF + Wave32/Wave64 CDEF, GPU-MCU indirect dispatch with integer MLP routing (`Jev v2`), cooperative range coding, and adaptive CDFs.
+  - Verified **bit-exact** across all 6 formats against `libdav1d`, `libaom-av1`, internal GPU reconstruction, and cross-vendor GPUs (identical IVF output bytes).
 - **Application Integrations**:
-  - **OBS Studio plugin** (`anygpuav1_solo.dll` / `libanygpuav1_solo.so`)
-  - **FFmpeg native encoder** (`-c:v anygpu_solo_av1`)
-  - **AviUtl ExEdit2 output plugin** (`anygpuav1_solo.auo2`)
+  - **OBS Studio plugin** (`anygpuav1_solo.dll` / `libanygpuav1_solo.so` — supports `I420`/`NV12`/`P010`/`I422`/`I444`)
+  - **FFmpeg native encoder** (`-c:v anygpu_solo_av1` — all 6 pixel formats)
+  - **AviUtl ExEdit2 output plugin** (`anygpuav1_solo.auo2` — supports 16-bit `PA64` input for 10-bit export)
 
 ---
 
@@ -218,21 +219,20 @@ Prebuilt Windows binaries (AV1 CLI, AV2 CLI, and OBS/FFmpeg/AviUtl2 plugins) and
 
 ---
 
-## Solo GPU AV2 (Experimental — Phase AV2-3)
+## Solo GPU AV2 (Experimental — Phase AV2-4)
 
 This repository also includes a standalone pure Vulkan 1.1 Compute **AV2 v1.0 (`.obu`)** encoder and decoder (`src/solo_av2*`, `tools/solo_av2*`). See [docs/solo-av2.md](docs/solo-av2.md) and [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md) for full details.
 
 - **Conformance**: All 81 conditions × 648 encodes across 14 geometries (`16×16`–`1920×1088` + 4K `3840×2160`), Q 1–255, tool combinations, and tile grids—plus **all 81 GPU decode conditions × 1,636 frames on both RTX and Radeon**—pass **GPU recon == Vulkan Compute GPU decode == VideoLAN `dav2d --strict 1` bit-exact decode**, **RTX == Radeon `.obu` byte identity**, and **cooperative == sequential MSAC / 1-in-flight == 2-in-flight identity**.
-- **Measured 1080p60 / 8 Mbps Quality (Quality Default `--tools 191`, 2 Real-World Clips + Synthetic/Blind)**:
-  - Clip B: **VMAF 94.599 / PSNR-Y 37.449 dB / SSIM 0.99363** (Phase AV2-3 fixes PSNR-Y BD-rate vs AV2-1 from +1.13% to **−0.94%**; BD-rate vs AV1 Phase 11: **−36.7% VMAF / −56.4% PSNR-Y / −21.5% SSIM**)
-  - Clip A: **VMAF 92.893 / PSNR-Y 34.087 dB / SSIM 0.97878** (BD-rate vs AV1 Phase 11: **−21.5% VMAF / −46.0% PSNR-Y / −11.5% SSIM**)
-  - Synthetic & blind clips: Intra-in-P, GOLDEN 2nd reference, and parallel RD quantization beat AV1 Phase 11 across `pattern` (**−9.1% VMAF**), `zoom` (**−1.9% VMAF**), `motion` (**−43.8% VMAF**, <0.8% bitrate overshoot), and blind `fractal` (**−32.9% VMAF**).
-- **Speed & Real-Time Latency (Phase AV2-3)**:
-  - **RTX 5070 Ti (1080p8M)**: Full quality + 16×8 tiles (`--tools 191 --tiles 16x8`) hits **444.4 / 526.4 fps** (VMAF 94.32 / 91.03); fast preset (`--tools 199`) hits **732.2 / 936.8 fps** (**0 / 1,198 late** at 60 Hz).
-  - **AMD Radeon 2-CU iGPU (720p5M)**: Fast preset (`--tools 197`) hits **69.5 / 81.1 fps**, **0 / 718 late** at 720p30 (`16x8` + `--key-budget-pct 50`; 286/1,198 late at 720p60 — use AV1 for strict 720p60 on 2-CU iGPUs).
+- **Measured 1080p60 / 8 Mbps Quality (Quality Default `--tools 191`, Phase AV2-4)**:
+  - Improves VMAF and SSIM BD-rate across **all 7 benchmark clips vs both AV2-2 and AV2-3** (7-clip average: **−3.87% VMAF vs AV2-2 / −3.28% VMAF vs AV2-3**).
+  - Clip B: **VMAF 94.801 / PSNR-Y 37.528 dB** (−3.09% VMAF / −2.76% PSNR-Y / −5.83% SSIM vs AV2-2), plus consistent gains on `captureA` (−1.66% vs AV2-3), `motion` (−3.81%), `zoom` (−3.54%), `fractal` (−3.46%), `grain` (−9.61%), and newly added blind `fractal2`/`grain2`.
+- **Speed & Real-Time Latency (Phase AV2-4)**:
+  - **RTX 5070 Ti (1080p8M)**: Full quality + 16×8 tiles (`--tools 191 --tiles 16x8`) gains **+11.9–13.9%** in same-day A/B tests (409–494 fps, VMAF 94.39 / 91.51), **0 / 1,198 late** at 60 Hz (p99 5.2–5.8 ms).
+  - **AMD Radeon 2-CU iGPU (720p5M)**: Fast preset (`--tools 197`) reaches **87.6 / 106.9 fps** (**+26–32% faster vs AV2-3**), **0 / 718 late** at 720p30 (`16x8` + `--key-budget-pct 50`), cutting 720p60 late frames from 286 → 115 / 1,198 (use AV1 for strict 0-late 720p60 on 2-CU iGPUs).
 - **Low-CPU Playback & Pure Vulkan Compute GPU AV2 Decoder**:
-  - Enabling NASM SIMD in `libdav2d` + GPU YUV texture presentation (default, 4 threads) cuts average 1080p60 playback CPU from **14.62% → 3.14% (~79% reduction, peak 6.63%)**.
-  - Also includes a **pure Vulkan 1.1 Compute AV2 decoder** (`src/solo_av2_dec.comp`, tile-parallel MSAC → IDCT → MC/Intra → Deblock → CDEF on GPU, **108.3 fps** at 1080p, **5.06%** avg CPU, selectable via `SOLO_AV2_DEC=gpu` with seamless automatic CPU fallback).
+  - NASM SIMD `libdav2d` + GPU YUV texture presentation (default, 4 threads) cuts average 1080p60 playback CPU from 14.62% → **3.1–3.6% (~75–79% reduction)**.
+  - Also includes a **pure Vulkan 1.1 Compute AV2 decoder** (`src/solo_av2_dec.comp`, tile-parallel MSAC → IDCT → MC/Intra → Deblock → CDEF on GPU, **151.6 fps** via FFmpeg / **208.9 fps** C-API 2-in-flight async, **4.84%** avg CPU, selectable via `SOLO_AV2_DEC=gpu` with seamless automatic CPU fallback).
 - **Build**: Windows `pwsh -NoProfile -File tools/build_solo_av2.ps1`; Linux `bash tools/build_solo_av2.sh --snapshot-only`.
 - **Plugins & Local Playback**: Includes the shared AV2 C-ABI core (`src/solo_av2_api.h` / `src/solo_av2_core.cpp`), **FFmpeg native AV2 encoder (`-c:v anygpu_solo_av2`) + GPU/SIMD AV2 decoder + standalone `ffplay.exe` player (`tools/play_av2.cmd`)**, **AviUtl2 output plugin (`anygpuav2_solo.auo2`)**, and **OBS Studio 33 dedicated OBU recording plugin (`anygpuav2_solo.dll` + `record_av2.lua`)**. See [docs/solo-av2-integrations.md](docs/solo-av2-integrations.md).
 

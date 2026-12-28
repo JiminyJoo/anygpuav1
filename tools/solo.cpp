@@ -2,6 +2,7 @@
 // compute graph for each frame and wraps the returned OBUs in IVF.
 #include <vulkan/vulkan.h>
 #include "../src/solo_accel.h"
+#include "../src/solo_format.h"
 #include <cstdlib>
 #include <stdexcept>
 #ifdef _WIN32
@@ -100,6 +101,8 @@ struct Solo{
         VkFence fence{};VkDescriptorSet set{};U frame=0,count=0,jobs=0,queueLimit=0;bool detail=false;
     } slots[2];
     U depth=1;
+    SoloFormat fmt;
+    bool p010=false;
     // Optional input upload buffer (write-combined system memory or
     // host-visible VRAM); output readback stays in HOST_CACHED buf[0].
     VkBuffer bufIn{};VkDeviceMemory memIn{};U *inHost=nullptr;bool inBound=false;
@@ -158,7 +161,7 @@ struct Solo{
     void openCache(const VkPhysicalDeviceProperties& props,const std::vector<U>& shader){
         char name[160];
         std::snprintf(name,sizeof name,"solo-%04x-%04x-%016llx-%llu.cache",props.vendorID,props.deviceID,
-                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)),
+                      static_cast<unsigned long long>(fingerprint(shader.data(),shader.size()*4)^(fmt.extended()?fmt.spec():0u)),
                       static_cast<unsigned long long>(flagMask()));
         cachePath=(assetDir/name).string();
         std::ifstream f(cachePath,std::ios::binary|std::ios::ate);
@@ -218,11 +221,23 @@ struct Solo{
         }
         need(family<count,"compute queue");
         std::fprintf(stderr,"queue_family=%u queue_type=%s\n",family,(list[family].queueFlags&VK_QUEUE_GRAPHICS_BIT)?"graphics":"compute");
+        fmt.set(std::getenv("SOLO_BIT_DEPTH")?U(std::stoul(std::getenv("SOLO_BIT_DEPTH"))):8,
+                std::getenv("SOLO_CHROMA")?U(std::stoul(std::getenv("SOLO_CHROMA"))):420);
+        if(const char *arg=std::getenv("SOLO_P010")){
+            need(!std::strcmp(arg,"0") || !std::strcmp(arg,"1"),"SOLO_P010 must be 0 or 1");
+            p010=arg[0]=='1';
+            if(p010){
+                need(fmt.chroma==420 && (fmt.depth==10 || !std::getenv("SOLO_BIT_DEPTH")),"P010 requires 10-bit 420");
+                fmt.depth=10;
+            }
+        }
+        if(fmt.extended()){flags=4061626279u;flagsHigh=1;}
         if(const char *arg=std::getenv("SOLO_FLAGS")){
             const unsigned long long value=std::stoull(arg);
             flags=U(value);flagsHigh=U(value>>32);
         }
         if(const char *arg=std::getenv("SOLO_KBPS"))kbps=std::stoul(arg);
+        need(!fmt.extended() || ((flags&3584)==3584 && !(flags&8388608)), "extended formats require a filtered single-reference v2 preset");
         need(!(flags&65536) || (flags&2048),"GOLDEN requires filtered reference output");
         need((!(flags&(1u<<28)) || (flags&1024)) && (!(flags&8388608) || (flags&65536)), "compound requires GOLDEN");
         need(!(flags>>25) || ((flags&(1u<<25)) && (flags&491431)==491431 && !(flags&4194304)), "v2 requires Phase 5 base");
@@ -271,7 +286,7 @@ struct Solo{
         // Optional speedups. The Vulkan 1.1 shader is the bit-exact fallback.
         accel.probe(instance,gpu,props.apiVersion);
         const int wantDot=SoloAccel::choice("SOLO_DP4A"),wantMatrix=SoloAccel::choice("SOLO_COOPMAT");
-        useDot=(flags&1024) && accel.useDot(wantDot);
+        useDot=!fmt.extended() && (flags&1024) && accel.useDot(wantDot);
         if(wantDot==1 && !useDot)std::fprintf(stderr,"SOLO_DP4A=1 unavailable, using the scalar shader\n");
         if(wantMatrix==1)std::fprintf(stderr,"SOLO_COOPMAT=1 ignored: no cooperative-matrix kernel beat the scalar shader\n");
         VkPhysicalDeviceVulkan13Features f13{};f13.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -279,7 +294,7 @@ struct Solo{
         f13.shaderIntegerDotProduct=useDot;f13.maintenance4=useDot;
         if(accel.vulkan13)di.pNext=&f13;
         check(vkCreateDevice(gpu,&di,nullptr,&dev));vkGetDeviceQueue(dev,family,0,&queue);
-        const U scratchMiB=(flags&65536)?131u:(flags&1024)?128u:96u;
+        const U scratchMiB=fmt.extended()?328u:(flags&65536)?131u:(flags&1024)?128u:96u;
         need(props.limits.maxStorageBufferRange>=(scratchMiB<<20),"insufficient device buffer range");
         if(const char *arg=std::getenv("SOLO_PROFILE")){
             detail=!std::strcmp(arg,"2");
@@ -309,7 +324,7 @@ struct Solo{
         for(U n=0;n<(depth==2?5u:3u);n++){
             const U i=n<3?n:n==3?0:2;
             VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bi.size=(i==0?11u:i==1?scratchMiB:4u)<<20;
+            bi.size=(i==0?fmt.transportMiB():i==1?scratchMiB:fmt.inputMiB())<<20;
             bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|(i==0?VK_BUFFER_USAGE_TRANSFER_SRC_BIT:
                 i==1?VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT:VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             check(vkCreateBuffer(dev,&bi,nullptr,&buf[n]));
@@ -346,7 +361,7 @@ struct Solo{
         };
         directInput=(flags&1024) && uma && mode=="cached" && !std::getenv("SOLO_STAGE_INPUT");
         if(mode!="cached"){
-            VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bi.size=4u<<20;
+            VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bi.size=fmt.inputMiB()<<20;
             bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
             check(vkCreateBuffer(dev,&bi,nullptr,&bufIn));
             VkMemoryRequirements req;vkGetBufferMemoryRequirements(dev,bufIn,&req);
@@ -376,12 +391,12 @@ struct Solo{
             check(vkMapMemory(dev,memIn,0,VK_WHOLE_SIZE,0,reinterpret_cast<void**>(&inHost)));
             // Host-visible VRAM is read by compute directly; no per-frame copy.
             inBound=mode=="rebar";
-            if(inBound)infos[2]={bufIn,0,4u<<20};
+            if(inBound)infos[2]={bufIn,0,fmt.inputMiB()<<20};
         }
         inputMode=directInput?"direct":mode=="cached"?"cached":mode=="wc"?"wc":"rebar";
         std::fprintf(stderr,"input_mode=%s\n",inputMode);
         assetDir=assetRoot(flags&1024)/"build";
-        auto tbl=readWords(assetDir/((flags&1024)?"av1_tables_v2.bin":"av1_tables.bin"));need(tbl.size()<SRC,"table overflow");
+        auto tbl=readWords(assetDir/(fmt.extended()?"av1_tables_v2_ext.bin":(flags&1024)?"av1_tables_v2.bin":"av1_tables.bin"));need(tbl.size()<SRC,"table overflow");
         for(U k=0;k<depth;k++)std::copy(tbl.begin(),tbl.end(),slots[k].host);
         if(inHost)std::copy(tbl.begin(),tbl.end(),inHost);
         VkDescriptorSetLayoutCreateInfo li{};li.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
@@ -396,7 +411,7 @@ struct Solo{
         for(U k=0;k<depth;k++){
             check(vkAllocateDescriptorSets(dev,&dai,&slots[k].set));
             infos[0].buffer=slots[k].transport;
-            if(!inBound)infos[2]={directInput?slots[k].transport:slots[k].source,0,4u<<20};
+            if(!inBound)infos[2]={directInput?slots[k].transport:slots[k].source,0,fmt.inputMiB()<<20};
             wr.dstSet=slots[k].set;
             vkUpdateDescriptorSets(dev,1,&wr,0,nullptr);
         }
@@ -409,7 +424,7 @@ struct Solo{
             useDot=false;
         }
         std::fprintf(stderr,"dp4a=%d coopmat=0 matrix_shape=%ux%ux%u\n",int(useDot),accel.matrix[0],accel.matrix[1],accel.matrix[2]);
-        auto shader=readWords(assetDir/(useDot?"solo_v2_dp4a.spv":(flags&1024)?"solo_v2.spv":"solo.spv"));
+        auto shader=readWords(assetDir/(fmt.extended()?"solo_v2_ext.spv":useDot?"solo_v2_dp4a.spv":(flags&1024)?"solo_v2.spv":"solo.spv"));
         openCache(props,shader);
         VkShaderModuleCreateInfo mi{};mi.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;mi.codeSize=shader.size()*4;mi.pCode=shader.data();
         check(vkCreateShaderModule(dev,&mi,nullptr,&module));
@@ -418,7 +433,7 @@ struct Solo{
         cp.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;cp.stage.module=module;cp.stage.pName="main";
         // Specialize per stage so that the entropy coder's register pressure
         // does not constrain transform and motion workgroups on small GPUs.
-        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)},{9,9*sizeof(U),sizeof(U)},{10,10*sizeof(U),sizeof(U)}};
+        VkSpecializationMapEntry fields[]={{0,0,sizeof(U)},{1,sizeof(U),sizeof(U)},{2,2*sizeof(U),sizeof(U)},{3,3*sizeof(U),sizeof(U)},{4,4*sizeof(U),sizeof(U)},{5,5*sizeof(U),sizeof(U)},{6,6*sizeof(U),sizeof(U)},{7,7*sizeof(U),sizeof(U)},{8,8*sizeof(U),sizeof(U)},{9,9*sizeof(U),sizeof(U)},{10,10*sizeof(U),sizeof(U)},{11,11*sizeof(U),sizeof(U)}};
         // Generator appends the packed bank size for LDS specialization.
         U bankWords=(flags&1024)?tbl.back():0;
         need(!(flags&1024) || (bankWords>0 && bankWords<=2048),"invalid CDF size");
@@ -430,8 +445,8 @@ struct Solo{
         U txGroup=64;
         if(const char* arg=std::getenv("SOLO_TX_GROUP"))txGroup=std::stoul(arg);
         need(txGroup==32 || txGroup==64,"transform group");
-        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop,flags,flagsHigh};
-        VkSpecializationInfo spec{(flags&1024)?11u:3u,fields,(flags&1024)?sizeof values:3*sizeof(U),values};
+        U values[]={0,flags&512u,cacheLanes,64,flags&65536u,flags&8388608u,(flags&(1u<<27))?2u:U(bool(flags&16777216u)),(flags>>25)&7u,rangeCoop,flags,flagsHigh,fmt.spec()};
+        VkSpecializationInfo spec{fmt.extended()?12u:(flags&1024)?11u:3u,fields,fmt.extended()?sizeof values:(flags&1024)?11*sizeof(U):3*sizeof(U),values};
         cp.stage.pSpecializationInfo=&spec;
         for(U i=0;i<((flags&1024)?23u:10u);i++){
             if(i>=10 && i<=12 && !(flags&2048))continue;
@@ -472,6 +487,11 @@ struct Solo{
     }
     void wait(Slot& s){check(vkWaitForFences(dev,1,&s.fence,VK_TRUE,10000000000ULL));}
     void send(U slot,U w,U height,U frame,U q,U limit,U trace,U gop,U zone){
+        if(height&7){
+            fmt.pad(reinterpret_cast<uint8_t*>(input(slot)+fmt.source()),w,height);
+            limit|=(8-(height&7))<<8;
+            height=(height+7)&~7u;
+        }
         Slot& s=slots[slot];
         const VkCommandBuffer cmd=s.cmd;
         const bool v2=(flags&1024)!=0;
@@ -491,7 +511,7 @@ struct Solo{
             vkCmdResetQueryPool(cmd,queries,0,20);
             vkCmdWriteTimestamp(cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,queries,0);
         }
-        VkBufferCopy upload{4*SRC,4*SRC,VkDeviceSize(w)*height*3/2};
+        VkBufferCopy upload{4*fmt.source(),4*fmt.source(),fmt.bytes(w,height)};
         if(!directInput && !inBound)vkCmdCopyBuffer(cmd,inHost?bufIn:s.transport,s.source,1,&upload);
         for(U stage=0;stage<10;stage++){
             constexpr U order[]={7,6,8,9,0,1,2,3,4,5};U i=order[stage];
@@ -620,7 +640,7 @@ struct Solo{
                         constexpr U meta=34816*64+256+2*plane+2*1920*1088/4+2*1920*1088/16+2048;
                         constexpr U commands=meta+cells*(6+96+752)+8*8704+cells+4096+48*768;
                         static_assert(commands+3*48+2*510<=(128u<<18));
-                        vkCmdDispatchIndirect(cmd,buf[1],4*(commands+3*(pass-1)));
+                        vkCmdDispatchIndirect(cmd,buf[1],4*(commands+fmt.commandOffset()+3*(pass-1)));
                     }else vkCmdDispatch(cmd,groups[i],1,1);
                 }
                 // Phase 11: blocks with many coefficients take a group each.
@@ -751,8 +771,11 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         need(gop>0,"invalid GOP");
         need(limit>=1 && limit<=64 && trace<=1,"scan or trace");
         U w=std::stoul(argv[3]),h=std::stoul(argv[4]),n=std::stoul(argv[5]),q=std::stoul(argv[7]);
-        need(w && w<=1920 && !(w%64) && h>=8 && h<=1088 && !(h%8) && n && n<=1000000 && q && q<256,"geometry/quantizer");
-        const size_t frameBytes=size_t(w)*h*3/2;
+        need(w && w<=1920 && !(w%64) && h>=8 && h<=1088 && !(h%2) && n && n<=1000000 && q && q<256,"geometry/quantizer");
+        const auto begin=Clock::now();
+        if(!gpu.dev)gpu.start(std::stoul(argv[6]));
+        need(gpu.fmt.extended() || !(h%8),"legacy 8-bit 420 height requires a multiple of 8");
+        const size_t frameBytes=gpu.fmt.bytes(w,h);
         bool pipeIn=std::string(argv[1])=="-",pipeOut=std::string(argv[2])=="-";
 #ifdef _WIN32
         if(pipeIn)need(_setmode(_fileno(stdin),_O_BINARY)!=-1,"binary stdin");
@@ -768,8 +791,6 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         std::ostream &output=pipeOut?std::cout:local;
         if(trace)recon.open(prefix+".blocks",std::ios::binary);
         need(output && timing && recon,"open output");
-        auto begin=Clock::now();
-        if(!gpu.dev)gpu.start(std::stoul(argv[6]));
         if(const char* test=std::getenv("SOLO_QUEUE_TEST")){
             U mode=std::stoul(test);
             need(trace && (gpu.flags&3145728) && mode<=4 && h%16==0,"queue test requires aligned trace");
@@ -782,7 +803,7 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         if(const char* arg=std::getenv("SOLO_WARMUP"))warmup=std::stoul(arg);
         need(warmup<=1000,"SOLO_WARMUP 0..1000");
         if(warmup){
-            for(U k=0;k<gpu.depth;k++)std::memset(gpu.input(k)+Solo::SRC,0,frameBytes);
+            for(U k=0;k<gpu.depth;k++)std::memset(gpu.input(k)+gpu.fmt.source(),0,frameBytes);
             for(U i=0;i<warmup;i++){gpu.send(i%gpu.depth,w,h,i,q,limit,0,gop,zone);gpu.finish(i%gpu.depth);}
             std::fprintf(stderr,"warmup=%u\n",warmup);
         }
@@ -804,10 +825,21 @@ static void runEncode(int argc,char **argv,Solo& gpu){
         // Traces share debug records between frames, so they run one at a time.
         const U depth=trace?1:gpu.depth;
         struct Stamp{Clock::time_point begin,sent;} stamps[2];
+        std::vector<uint16_t> semiplanar(gpu.p010?frameBytes/2:0);
         auto feed=[&](U i){
             const U k=i%depth;
             stamps[k].begin=Clock::now();
-            need(std::fread(gpu.input(k)+Solo::SRC,1,frameBytes,input)==frameBytes,"input read");
+            auto *dst=gpu.input(k)+gpu.fmt.source();
+            if(gpu.p010){
+                need(std::fread(semiplanar.data(),1,frameBytes,input)==frameBytes,"P010 input read");
+                auto *planes=reinterpret_cast<uint16_t*>(dst);
+                const U area=w*h;
+                for(U j=0;j<area;j++)planes[j]=semiplanar[j]>>6;
+                for(U j=0;j<area/4;j++){
+                    planes[area+j]=semiplanar[area+2*j]>>6;
+                    planes[area+area/4+j]=semiplanar[area+2*j+1]>>6;
+                }
+            }else need(std::fread(dst,1,frameBytes,input)==frameBytes,"input read");
             stamps[k].sent=Clock::now();
             gpu.send(k,w,h,i,q,limit,trace,gop,zone);
         };
@@ -825,7 +857,14 @@ static void runEncode(int argc,char **argv,Solo& gpu){
             U fh[]={bytes,i,0};
             output.write((char*)fh,12);output.write((char*)(host+Solo::OBU+4),bytes);
             if(pipeOut)output.flush();
-            if(trace)recon.write((char*)(host+Solo::RECON),w*h*3/2);
+            if(trace){
+                auto data=reinterpret_cast<const char*>(host+gpu.fmt.recon());
+                const U y=w*(gpu.fmt.depth==10?2u:1u),full=(h+7)&~7u;
+                const U c=(U(frameBytes)-y*h)/2,cp=(gpu.fmt.bytes(w,full)-y*full)/2;
+                recon.write(data,y*h);
+                recon.write(data+y*full,c);
+                recon.write(data+y*full+cp,c);
+            }
             need(output && recon,"frame write");
             timing<<i<<","<<bytes<<","<<std::chrono::duration<double,std::milli>(Clock::now()-t).count();
             if(gpu.queries){

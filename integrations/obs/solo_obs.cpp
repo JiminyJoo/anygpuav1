@@ -103,11 +103,20 @@ obs_properties_t *solo_obs_get_properties(void *) {
     return p;
 }
 
-void solo_obs_get_video_info(void *, struct video_scale_info *info) {
+video_format solo_format(video_format fmt) {
+    switch (fmt) {
+    case VIDEO_FORMAT_NV12:
+    case VIDEO_FORMAT_P010:
+    case VIDEO_FORMAT_I422:
+    case VIDEO_FORMAT_I444: return fmt;
+    default: return VIDEO_FORMAT_I420;
+    }
+}
+
+void solo_obs_get_video_info(void *data, struct video_scale_info *info) {
     if (!info)
         return;
-    if (info->format != VIDEO_FORMAT_NV12 && info->format != VIDEO_FORMAT_I420)
-        info->format = VIDEO_FORMAT_I420;
+    info->format = data ? static_cast<SoloObsInstance *>(data)->fmt : solo_format(info->format);
     info->colorspace = VIDEO_CS_709;
     info->range = VIDEO_RANGE_PARTIAL;
 }
@@ -133,6 +142,9 @@ void *solo_obs_create(obs_data_t *s, obs_encoder_t *e) {
     SoloConfig cfg;
     solo_config_default(&cfg);
     cfg.device_index = static_cast<uint32_t>(obs_data_get_int(s, "gpu"));
+    const video_format format = solo_format(voi ? voi->format : VIDEO_FORMAT_I420);
+    cfg.bit_depth = format == VIDEO_FORMAT_P010 ? 10 : 8;
+    cfg.chroma_format = format == VIDEO_FORMAT_I444 ? 444 : format == VIDEO_FORMAT_I422 ? 422 : 420;
     cfg.width = w;
     cfg.height = h;
     cfg.fps_num = fps_num;
@@ -184,7 +196,7 @@ void *solo_obs_create(obs_data_t *s, obs_encoder_t *e) {
     auto *inst = new SoloObsInstance();
     inst->obs = e;
     inst->enc = enc;
-    inst->fmt = (voi && voi->format == VIDEO_FORMAT_NV12) ? VIDEO_FORMAT_NV12 : VIDEO_FORMAT_I420;
+    inst->fmt = format;
     inst->fps_num = fps_num;
     inst->fps_den = fps_den;
     inst->cbr = cbr;
@@ -241,13 +253,13 @@ bool solo_obs_encode(void *data, struct encoder_frame *f, struct encoder_packet 
     SoloPacket pkt{};
     char err[256]{};
     int rc = -1;
-    if (inst->fmt == VIDEO_FORMAT_NV12) {
-        rc = solo_encode_nv12(inst->enc,
+    if (inst->fmt == VIDEO_FORMAT_NV12 || inst->fmt == VIDEO_FORMAT_P010) {
+        rc = (inst->fmt == VIDEO_FORMAT_P010 ? solo_encode_p010 : solo_encode_nv12)(inst->enc,
                               f->data[0], static_cast<int>(f->linesize[0]),
                               f->data[1], static_cast<int>(f->linesize[1]),
                               0, &pkt, err, sizeof(err));
     } else {
-        rc = solo_encode_i420(inst->enc,
+        rc = solo_encode_planar(inst->enc,
                               f->data[0], static_cast<int>(f->linesize[0]),
                               f->data[1], static_cast<int>(f->linesize[1]),
                               f->data[2], static_cast<int>(f->linesize[2]),

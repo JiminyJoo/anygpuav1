@@ -7,6 +7,10 @@ uint lfLevel(uint plane){
     return plane==0?(balanced()?level*3/2:level):level*3/4;
 }
 uint strengthCode(bool uv){
+#ifdef SOLO_EXT_FMT
+    // A cropped final CDEF unit has no complete 8x8 direction grid.
+    if((p.limit>>8)!=0)return 0;
+#endif
     uint q=qp();
     // Primary-only CDEF. Reserve chroma filtering for coarse quantizers.
     uint pri=uv?uint(max(0,int(q)-175))/20:uint(max(0,int(q)-65))/16;
@@ -14,8 +18,13 @@ uint strengthCode(bool uv){
 }
 uint damping(){return 3+(qp()>>6);}
 shared int values[stageID==10 || stageID==11?64*17:1],outVals[stageID==10 || stageID==11?64*17:1];
+#ifdef SOLO_EXT_FMT
+int sat(int x){return clamp(x,-(128<<DEPTH_SHIFT),(128<<DEPTH_SHIFT)-1);}
+int intensity(int i){return clamp(i,0,MAX_PX);}
+#else
 int sat(int x){return clamp(x,-128,127);}
 int intensity(int i){return clamp(i,0,255);}
+#endif
 void flatEdge(int center,int r){
     int low=center-1-r,high=center+r;
     int total=(r+1)*values[low];
@@ -33,15 +42,21 @@ void filterEdge(int center,uint mode){
     if(level==0)return;
     uint length=mode>>6;
     int limit=int(level),blimit=3*limit+4,hev=limit>>4;
+#ifdef SOLO_EXT_FMT
+    limit<<=DEPTH_SHIFT;blimit<<=DEPTH_SHIFT;hev<<=DEPTH_SHIFT;
+#define FLAT_LIMIT (1<<DEPTH_SHIFT)
+#else
+#define FLAT_LIMIT 1
+#endif
     int p0=values[center-1],q0=values[center],p1=values[center-2],q1=values[center+1];
     int diff=max(abs(p1-p0),abs(q1-q0));
     if(diff>limit || 2*abs(p0-q0)+abs(p1-q1)/2>blimit)return;
-    bool isFlat=length!=0 && diff<=1;
+    bool isFlat=length!=0 && diff<=FLAT_LIMIT;
     // 6 uses 3 pixels per side, 8 and 14 use 4 for filter_mask.
     for(int i=2;i<(length==0?2:length==1?3:4);i++){
         int before=values[center-1-i],after=values[center+i];
         if(max(abs(before-values[center-i]),abs(after-values[center+i-1]))>limit)return;
-        if(max(abs(before-p0),abs(after-q0))>1)isFlat=false;
+        if(max(abs(before-p0),abs(after-q0))>FLAT_LIMIT)isFlat=false;
     }
     if(!isFlat){
         bool high=diff>hev;
@@ -55,7 +70,7 @@ void filterEdge(int center,uint mode){
         return;
     }
     if(length==3)for(int k=4;k<7;k++)
-        if(max(abs(values[center-1-k]-p0),abs(values[center+k]-q0))>1)length=2;
+        if(max(abs(values[center-1-k]-p0),abs(values[center+k]-q0))>FLAT_LIMIT)length=2;
     // AV1 flat kernels: replicated extremes, one extra centre weight
     // in the 7-tap kernel and three in the 5- and 13-tap kernels.
     if(length==1)flatEdge(center,2);
@@ -66,10 +81,18 @@ void filterEdge(int center,uint mode){
 
 shared uint edgeCtrl[stageID==10?18:1];
 uint edgeMode(uint x,uint y,bool horizontal,uint plane){
+#ifdef SOLO_EXT_FMT
+    uint shift=3-(horizontal?sy(plane):sx(plane));
+#else
     uint shift=plane==0?3:2;
+#endif
     uint coord=horizontal?y:x;
     if(coord==0 || (coord&((1u<<shift)-1))!=0)return 0;
+#ifdef SOLO_EXT_FMT
+    uvec2 b=uvec2(x,y)>>(uvec2(3)-uvec2(sx(plane),sy(plane)));
+#else
     uvec2 b=uvec2(x,y)>>shift;
+#endif
     uint here=cell(b),n=a[SHAPE+here];
     // One transform per coded prediction block. Merged inter skips
     // have no internal prediction edges and therefore no internal LF.
@@ -79,6 +102,39 @@ uint edgeMode(uint x,uint y,bool horizontal,uint plane){
     uint kind=plane!=0?(size==4?0:1):size==8?2:3;
     return (kind<<6)|lfLevel(plane);
 }
+#ifdef SOLO_EXT_FMT
+// Each boundary owns half of each adjacent cell. A side with a 16+
+// transform owns eight luma pixels, a split owns four. Include inactive
+// boundaries in the copy, so every pixel is written exactly once.
+void deblock(uint lane){
+    if(p.stage==100)return;
+    bool horizontal=stageID==11;
+    uint pl=gl_WorkGroupID.z,w=p.w>>sx(pl),rows=p.height>>sy(pl);
+    uint across=gl_WorkGroupID.y*64+lane;
+    if(across>=(horizontal?w:rows))return;
+    uint length=horizontal?rows:w,step=8>>(horizontal?sy(pl):sx(pl));
+    uint from=horizontal?nativeScratch:nativeCurrent(),to=horizontal?nativePrevious():nativeScratch;
+    uint base=planeBase(pl)+(horizontal?across:across*w),stride=horizontal?w:1;
+    for(uint k=0;k<2;k++){
+        uint c=(gl_WorkGroupID.x*2+k)*step;
+        if(c>length)continue;
+        uint x=horizontal?across:min(c,w-1),y=horizontal?min(c,rows-1):across;
+        uvec2 b=uvec2(x,y)>>(uvec2(3)-uvec2(sx(pl),sy(pl)));
+        bool after=c<length && a[SHAPE+cell(b)]==1;
+        if(c>0 && c<length)b-=horizontal?uvec2(0,1):uvec2(1,0);
+        bool before=c>0 && a[SHAPE+cell(b)]==1;
+        if(k!=0 && !before && !after)continue;
+        int l=c==0?0:int(before?step/2:step),r=c==length?0:int(after?step/2:step);
+        int center=int(lane*17+8);
+        for(int j=-l;j<r;j++){
+            int v=int(a[from+base+(c+j)*stride]);
+            values[center+j]=v;outVals[center+j]=v;
+        }
+        if(c>0 && c<length)filterEdge(center,edgeMode(x,y,horizontal,pl));
+        for(int j=-l;j<r;j++)a[to+base+(c+j)*stride]=uint(outVals[center+j]);
+    }
+}
+#else
 // A partial final row has 8-wide Y and 4-wide UV prediction units.
 // Duplicate the halo edge to keep adjacent packed chroma writes disjoint.
 void shortRow(uint lane,uint plane,uint w,uint height){
@@ -218,6 +274,7 @@ void deblock(uint lane){
         a[to+off+(y*w+x)/4]=result;
     }
 }
+#endif
 // Two extra whole columns on each side keep the source loads aligned.
 // Out-of-frame neighbours are marked with a sentinel.
 shared int taps[stageID==12?16*12+2*12*8:1];
@@ -253,7 +310,11 @@ void findDirection(){
         int sub=(dir&1)!=0?j/2:dir==0 || dir==4?j:0;
         int u=(dir==3 || dir==4 || dir==5)?7-j:j;
         int v=(line-sub)&7;
+#ifdef SOLO_EXT_FMT
+        int value=(taps[36+(dir>=5?u*16+v:v*16+u)]>>DEPTH_SHIFT)-128;
+#else
         int value=taps[36+(dir>=5?u*16+v:v*16+u)]-128;
+#endif
         if(line>=sub){first+=value;len++;}
         else second+=value;
     }
@@ -282,16 +343,30 @@ uint filtered(int at,int pitch,uint strength,bool chroma){
     int center=taps[at];
     if(strength==0)return uint(center);
     int pri=int(strength>>2),dir=direction;
+#ifdef SOLO_EXT_FMT
+    pri<<=DEPTH_SHIFT;
+    if(chroma && SSX!=SSY){
+        const int remap[8]=int[](7,0,2,4,5,6,6,6);
+        dir=remap[dir];
+    }
+#endif
     if(!chroma){
         int f=clamp(findMSB(variance>>6),0,12);
         pri=variance==0?0:(pri*(4+f)+8)>>4;
     }
     int damping=int(damping())-int(chroma);
+#ifdef SOLO_EXT_FMT
+    damping+=int(DEPTH_SHIFT);
+#endif
     int sp=max(0,damping-findMSB(pri));
     int sum=0;
     [[unroll]] for(int k=0;k<2;k++){
         ivec2 delta=cdefOffset(dir,k);
+#ifdef SOLO_EXT_FMT
+        int coeff=((pri>>DEPTH_SHIFT)&1)!=0?3:4-2*k;
+#else
         int coeff=(pri&1)!=0?3:4-2*k;
+#endif
         [[unroll]] for(int side=-1;side<=1;side+=2){
             int v=taps[at+side*(delta.x+delta.y*pitch)];
             if(v<0)continue;
@@ -307,6 +382,51 @@ uint packed(uint lane){
     return pixels[first]|(pixels[first+1]<<8)|(pixels[first+2]<<16)|(pixels[first+3]<<24);
 }
 
+#ifdef SOLO_EXT_FMT
+void cdef(uint i,uint t){
+    uvec2 loc=uvec2(i%(p.w/8),i/(p.w/8));
+    bool applyFilter=a[EOB+leaf(loc)]!=0 && strengthCode(false)!=0;
+    for(uint pl=0;pl<3;pl++){
+        uint w=p.w>>sx(pl),height=p.height>>sy(pl),bw=8>>sx(pl),bh=8>>sy(pl);
+        uint x=loc.x*bw,y=loc.y*bh,base=planeBase(pl);
+        uint strength=strengthCode(pl!=0);
+        bool enabled=applyFilter && strength!=0;
+        if(enabled){
+            for(uint j=t;j<192;j+=gl_WorkGroupSize.x){
+                uint xx=x+j%16-4,yy=y+j/16-2;
+                taps[j]=xx<w && yy<height?int(a[nativePrevious()+base+yy*w+xx]):-1;
+            }
+            barrier();
+            if(pl==0)findDirection();
+        }
+        for(uint j=t;j<bw*bh;j+=gl_WorkGroupSize.x){
+            uint pos=base+(y+j/bw)*w+x+j%bw;
+            uint value=enabled?filtered(36+int((j/bw)*16+j%bw),16,strength,pl!=0):a[nativePrevious()+pos];
+            pixels[j]=value;
+            a[nativeCurrent()+pos]=value;
+            if(refreshGolden())a[nativeGolden+pos]=value;
+        }
+        barrier();
+        if(t<bw*bh/4){
+            uint j=4*t,pos=base+(y+j/bw)*w+x+j%bw;
+            uint word=0;
+            for(uint k=0;k<4;k++)word|=(pixels[j+k]>>DEPTH_SHIFT)<<(8*k);
+            if(pl==0){
+                a[current()+pos/4]=word;
+                if(refreshGolden())a[GOLDEN+pos/4]=word;
+            }
+            if(p.trace!=0){
+                if(DEPTH_SHIFT==0)h[RECON+pos/4]=word;
+                else{
+                    h[RECON+pos/2]=pixels[j]|(pixels[j+1]<<16);
+                    h[RECON+pos/2+1]=pixels[j+2]|(pixels[j+3]<<16);
+                }
+            }
+        }
+        barrier();
+    }
+}
+#else
 void cdef(uint i,uint t){
     uvec2 loc=uvec2(i%(p.w/8),i/(p.w/8));
     bool applyFilter=a[EOB+leaf(loc)]!=0 && strengthCode(false)!=0;
@@ -345,3 +465,4 @@ void cdef(uint i,uint t){
         if(p.trace!=0)h[RECON+pos]=value;
     }
 }
+#endif

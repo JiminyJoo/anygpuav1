@@ -132,7 +132,9 @@ int main(int argc, char **argv) {
     vo.info.height = h;
     vo.info.fps_num = 60;
     vo.info.fps_den = 1;
-    vo.info.format = VIDEO_FORMAT_I420;
+    const std::string input = argc >= 9 ? argv[8] : "i420";
+    const bool p010 = input == "p010", full = input == "i444", half = input == "i422";
+    vo.info.format = p010 ? VIDEO_FORMAT_P010 : full ? VIDEO_FORMAT_I444 : half ? VIDEO_FORMAT_I422 : VIDEO_FORMAT_I420;
     vo.info.colorspace = VIDEO_CS_709;
     vo.info.range = VIDEO_RANGE_PARTIAL;
 
@@ -163,8 +165,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const size_t y_bytes = size_t(w) * h;
-    const size_t c_bytes = y_bytes / 4;
+    const size_t y_bytes = size_t(w) * h * (p010 ? 2 : 1);
+    const size_t c_bytes = y_bytes / (full ? 1 : half ? 2 : 4);
     const size_t frame_bytes = y_bytes + 2 * c_bytes;
     std::vector<uint8_t> raw(frame_bytes);
 
@@ -188,9 +190,9 @@ int main(int argc, char **argv) {
         ef.data[0] = raw.data();
         ef.data[1] = raw.data() + y_bytes;
         ef.data[2] = raw.data() + y_bytes + c_bytes;
-        ef.linesize[0] = w;
-        ef.linesize[1] = w / 2;
-        ef.linesize[2] = w / 2;
+        ef.linesize[0] = p010 ? w * 2 : w;
+        ef.linesize[1] = p010 ? w * 2 : full ? w : w / 2;
+        ef.linesize[2] = full ? w : w / 2;
         ef.pts = i;
         encoder_packet pkt{};
         bool received = false;

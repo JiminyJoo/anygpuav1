@@ -32,7 +32,11 @@ namespace {
 
 constexpr DWORD FOURCC_YUY2 = 0x32595559u; // 'Y','U','Y','2'
 
+constexpr DWORD FOURCC_PA64 = 0x34364150u;
+constexpr const wchar_t *formats[] = {L"8-bit 4:2:0", L"10-bit 4:2:0", L"8-bit 4:2:2",
+                                      L"10-bit 4:2:2", L"8-bit 4:4:4", L"10-bit 4:4:4"};
 struct PluginConfig {
+    int pixel_format = 0;
     int gpu = 0;
     int preset = 0;       // 0=quality(11), 1=balanced(8A), 2=fast(7B), 3=rule(5), 4=phase 9, 5=phase 10
     int rate_control = 0; // 0=CBR, 1=CQP
@@ -84,6 +88,8 @@ fs::path iniPath() {
 
 void loadConfig() {
     std::wstring p = iniPath().wstring();
+    g_cfg.pixel_format = GetPrivateProfileIntW(L"SoloAV1", L"pixel_format", 0, p.c_str());
+    if (g_cfg.pixel_format < 0 || g_cfg.pixel_format > 5) g_cfg.pixel_format = 0;
     g_cfg.gpu          = GetPrivateProfileIntW(L"SoloAV1", L"gpu", 0, p.c_str());
     g_cfg.preset       = GetPrivateProfileIntW(L"SoloAV1", L"preset", 0, p.c_str());
     g_cfg.rate_control = GetPrivateProfileIntW(L"SoloAV1", L"rate_control", 0, p.c_str());
@@ -110,6 +116,7 @@ void saveConfig() {
         std::swprintf(buf, 32, L"%d", v);
         WritePrivateProfileStringW(L"SoloAV1", k, buf, p.c_str());
     };
+    put(L"pixel_format", g_cfg.pixel_format);
     put(L"gpu", g_cfg.gpu);
     put(L"preset", g_cfg.preset);
     put(L"rate_control", g_cfg.rate_control);
@@ -273,6 +280,38 @@ bool runFfmpegMux(const fs::path &ffmpeg, const fs::path &ivfPath, const fs::pat
     return exitCode == 0;
 }
 
+// The host supplies premultiplied R16G16B16A16_UNORM. Composite over
+// black and average each chroma footprint before rounding to limited 709.
+int encodePA64(SoloEncoder *enc, const SoloConfig &cfg, const uint16_t *rgba,
+               std::vector<uint8_t> &buf, SoloPacket *pkt, char *err, size_t cap) {
+    const int w = int(cfg.width), h = int(cfg.height), dx = cfg.chroma_format == 444 ? 1 : 2;
+    const int dy = cfg.chroma_format == 420 ? 2 : 1, bytes = cfg.bit_depth == 10 ? 2 : 1;
+    const int scale = bytes == 2 ? 4 : 1, cw = w / dx, ch = h / dy;
+    buf.resize(size_t(w * h + 2 * cw * ch) * bytes);
+    auto *y = buf.data(), *u = y + w * h * bytes, *v = u + cw * ch * bytes;
+    auto store = [bytes, scale](uint8_t *plane, int pos, double value) {
+        const auto sample = static_cast<uint16_t>(value * scale + 0.5);
+        std::memcpy(plane + pos * bytes, &sample, bytes);
+    };
+    for (int row = 0; row < h; row += dy) {
+        for (int col = 0; col < w; col += dx) {
+            double cb = 0, cr = 0;
+            for (int j = 0; j < dy; ++j) for (int k = 0; k < dx; ++k) {
+                const int pos = (row + j) * w + col + k;
+                const auto *p = rgba + 4 * pos;
+                const double luma = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                store(y, pos, 16 + 219 * luma / 65535);
+                cb += p[2] - luma;
+                cr += p[0] - luma;
+            }
+            const int pos = row / dy * cw + col / dx;
+            store(u, pos, 128 + 112 * cb / (0.9278 * 65535 * dx * dy));
+            store(v, pos, 128 + 112 * cr / (0.7874 * 65535 * dx * dy));
+        }
+    }
+    return solo_encode_planar(enc, y, w * bytes, u, cw * bytes, v, cw * bytes, 0, pkt, err, cap);
+}
+
 bool func_output(OUTPUT_INFO *oip) {
     if (!oip || !oip->savefile || !(oip->flag & OUTPUT_INFO::FLAG_VIDEO) || !oip->func_get_video) {
         showError(L"Invalid output parameters.");
@@ -312,6 +351,8 @@ bool func_output(OUTPUT_INFO *oip) {
 
     SoloConfig cfg;
     solo_config_default(&cfg);
+    cfg.bit_depth = (g_cfg.pixel_format & 1) ? 10 : 8;
+    cfg.chroma_format = g_cfg.pixel_format < 2 ? 420 : g_cfg.pixel_format < 4 ? 422 : 444;
     cfg.device_index = static_cast<uint32_t>(g_cfg.gpu);
     cfg.width = static_cast<uint32_t>(oip->w);
     cfg.height = static_cast<uint32_t>(oip->h);
@@ -368,6 +409,7 @@ bool func_output(OUTPUT_INFO *oip) {
 
     bool ok = true;
     uint32_t encodedFrames = 0;
+    std::vector<uint8_t> planar;
     const int dibStride = ((oip->w * 3) + 3) & ~3;
 
     for (int i = 0; i < oip->n; i++) {
@@ -380,19 +422,29 @@ bool func_output(OUTPUT_INFO *oip) {
 
         SoloPacket pkt{};
         int rc = -1;
-        void *yuy2 = oip->func_get_video(i, FOURCC_YUY2);
-        if (yuy2) {
-            rc = solo_encode_yuy2(enc, static_cast<const uint8_t *>(yuy2), oip->w * 2,
-                                  0, &pkt, err, sizeof(err));
-        } else {
-            void *rgb = oip->func_get_video(i, 0 /* BI_RGB */);
-            if (!rgb) {
-                showError(L"AviUtl2 returned null video frame.");
+        if (g_cfg.pixel_format) {
+            const auto *rgba = static_cast<const uint16_t *>(oip->func_get_video(i, FOURCC_PA64));
+            if (!rgba) {
+                showError(L"AviUtl2 did not supply a PA64 frame.");
                 ok = false;
                 break;
             }
-            rc = solo_encode_bgr24(enc, static_cast<const uint8_t *>(rgb), dibStride, 1,
-                                   0, &pkt, err, sizeof(err));
+            rc = encodePA64(enc, cfg, rgba, planar, &pkt, err, sizeof(err));
+        } else {
+            void *yuy2 = oip->func_get_video(i, FOURCC_YUY2);
+            if (yuy2) {
+                rc = solo_encode_yuy2(enc, static_cast<const uint8_t *>(yuy2), oip->w * 2,
+                                      0, &pkt, err, sizeof(err));
+            } else {
+                void *rgb = oip->func_get_video(i, 0 /* BI_RGB */);
+                if (!rgb) {
+                    showError(L"AviUtl2 returned null video frame.");
+                    ok = false;
+                    break;
+                }
+                rc = solo_encode_bgr24(enc, static_cast<const uint8_t *>(rgb), dibStride, 1,
+                                       0, &pkt, err, sizeof(err));
+            }
         }
         if (rc != 0) {
             showError(L"GPU encode error:\n" + widenUtf8(err));
@@ -446,6 +498,7 @@ bool func_output(OUTPUT_INFO *oip) {
 enum ControlId {
     IDC_GPU = 1001,
     IDC_PRESET,
+    IDC_FORMAT,
     IDC_RC,
     IDC_BITRATE,
     IDC_QINDEX,
@@ -535,6 +588,13 @@ INT_PTR CALLBACK configDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(cbPre, CB_SETCURSEL, st->cfg.preset, 0);
 
         y += 32;
+        addLabel(y, L"Pixel Format:");
+        HWND cbFormat = addCombo(y, IDC_FORMAT);
+        for (const auto *name : formats)
+            SendMessageW(cbFormat, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+        SendMessageW(cbFormat, CB_SETCURSEL, st->cfg.pixel_format, 0);
+
+        y += 32;
         addLabel(y, L"Rate Control:");
         HWND cbRc = addCombo(y, IDC_RC);
         SendMessageW(cbRc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"CBR (Target Bitrate)"));
@@ -584,6 +644,7 @@ INT_PTR CALLBACK configDlgProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (LOWORD(wp) == IDOK && st) {
             st->cfg.gpu = std::max(0, static_cast<int>(SendDlgItemMessageW(dlg, IDC_GPU, CB_GETCURSEL, 0, 0)));
+            st->cfg.pixel_format = std::max(0, static_cast<int>(SendDlgItemMessageW(dlg, IDC_FORMAT, CB_GETCURSEL, 0, 0)));
             st->cfg.preset = std::max(0, static_cast<int>(SendDlgItemMessageW(dlg, IDC_PRESET, CB_GETCURSEL, 0, 0)));
             st->cfg.rate_control = std::max(0, static_cast<int>(SendDlgItemMessageW(dlg, IDC_RC, CB_GETCURSEL, 0, 0)));
             st->cfg.bitrate_kbps = std::max(100, std::min(100000, getEditInt(dlg, IDC_BITRATE, st->cfg.bitrate_kbps)));
@@ -613,7 +674,7 @@ bool func_config(HWND hwnd, HINSTANCE) {
     } tpl{};
     tpl.dt.style = DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU;
     tpl.dt.cx = 224;
-    tpl.dt.cy = 186;
+    tpl.dt.cy = 208;
 
     DlgState st{g_cfg, false};
     DialogBoxIndirectParamW(g_hinst, &tpl.dt, hwnd, configDlgProc, reinterpret_cast<LPARAM>(&st));

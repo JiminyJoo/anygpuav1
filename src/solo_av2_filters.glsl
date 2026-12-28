@@ -6,8 +6,12 @@
 const int DB_Q_FIRST[3]=int[](45,40,32);
 const int DB_Q_MULT[8]=int[](32,25,19,19,0,18,0,17);
 const int DB_W_MULT[8]=int[](85,51,37,28,0,20,0,15);
-int edgePx[64];
-int across(int d,int line){return edgePx[(d+8)*4+line];}
+// Transpose vertical reads once. Shared rows are banked by lane so
+// variable filter lengths do not spill a private 64-element array.
+shared uint edgePx[STAGE==S_DEBLOCK?16u*GX:1u];
+int across(int d,int line){
+    return int(edgePx[uint(d+8)*GX+gl_LocalInvocationID.x]>>(8*line))&255;
+}
 int curve(int d,int line){return abs(across(d-1,line)-2*across(d,line)+across(d+1,line));}
 // Deviation from a straight line over n samples on either side.
 int ramp(int n,int side,int line){
@@ -45,14 +49,13 @@ void filterEdge(uint f,uint pl,bool vertical,ivec2 edge,int first,int neg,int po
     for(int k=-reach;k<reach;k+=vertical?4:1){
         ivec2 o=edge+(vertical?ivec2(k,0):ivec2(0,k));
         if(vertical){
-            for(int l=0;l<4;l++){
-                uint w=a[pixelWord(f,pl,uint(o.x),uint(o.y+l))];
-                for(int i=0;i<4;i++)edgePx[(k+8+i)*4+l]=int(w>>(8*i))&255;
+            uvec4 rows;
+            for(int l=0;l<4;l++)rows[l]=a[pixelWord(f,pl,uint(o.x),uint(o.y+l))];
+            for(int i=0;i<4;i++){
+                uvec4 r=(rows>>(8*i))&255u;
+                edgePx[uint(k+8+i)*GX+gl_LocalInvocationID.x]=r.x|(r.y<<8)|(r.z<<16)|(r.w<<24);
             }
-        }else{
-            uint w=a[pixelWord(f,pl,uint(o.x),uint(o.y))];
-            for(int i=0;i<4;i++)edgePx[(k+8)*4+i]=int(w>>(8*i))&255;
-        }
+        }else edgePx[uint(k+8)*GX+gl_LocalInvocationID.x]=a[pixelWord(f,pl,uint(o.x),uint(o.y))];
     }
     int q=int(a[CTRL+C_QTHR]),width=filterWidth(neg,pos,q,int(a[CTRL+C_SIDE]));
     if(width<1)return;

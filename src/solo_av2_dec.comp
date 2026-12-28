@@ -35,6 +35,7 @@ const bool INTRA_P=(TOOLS&8u)!=0u,GOLDEN=(TOOLS&16u)!=0u,RDOQ=(TOOLS&32u)!=0u;
 const bool USE_DEBLOCK=(TOOLS&1u)!=0u,USE_CDEF=(TOOLS&2u)!=0u;
 
 #include "solo_av2_tables.glsl"
+#define AV2_DECODER
 #include "solo_av2_layout.glsl"
 #include "solo_av2_butterflies.glsl"
 #include "solo_av2_quant.glsl"

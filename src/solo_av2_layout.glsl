@@ -96,7 +96,43 @@ uvec2 unmorton(uint v){
 }
 uint cellIndex(uvec2 c){return c.y*STRIDE+c.x;}
 
-uint blockAt(uvec2 c){return a[BLK+cellIndex(c)];}
+// During serial tile decoding keep one superblock row plus the previous
+// bottom edge in shared memory. Wide tiles use the backing arena instead.
+#ifdef AV2_DECODER
+const uint CACHE_W=((SBW+TILE_COLS-1u)/TILE_COLS+1u)*8u;
+const bool CACHE_TILE=STAGE==S_RANGE && CACHE_W<=128u;
+shared uvec2 tileMeta[CACHE_TILE?9u*CACHE_W:1u];
+uint cachedIndex(uvec2 c){return (c.y%9u)*CACHE_W+c.x%CACHE_W;}
+void rememberBlock(uvec2 c,uint b,uint mv,uint eob,uint mode){
+    if(CACHE_TILE){
+        uint info=(uint((eob&0xff800u)!=0u)<<16)|(uint((eob&0x1ff00000u)!=0u)<<17)|(eob&0xc0000000u);
+        tileMeta[cachedIndex(c)]=uvec2(b|(mode<<13)|info,mv);
+    }
+}
+#else
+const bool CACHE_TILE=false;
+#endif
+uint blockAt(uvec2 c){
+#ifdef AV2_DECODER
+    if(CACHE_TILE)return tileMeta[cachedIndex(c)].x&8191u;
+#endif
+    return a[BLK+cellIndex(c)];
+}
+uint motionAt(uvec2 c){
+#ifdef AV2_DECODER
+    if(CACHE_TILE)return tileMeta[cachedIndex(c)].y;
+#endif
+    return a[MV+cellIndex(c)];
+}
+uint eobAt(uvec2 c){
+#ifdef AV2_DECODER
+    if(CACHE_TILE){
+        uint v=tileMeta[cachedIndex(c)].x;
+        return (v&0xc0000000u)|((v&65536u)>>5)|((v&131072u)<<3);
+    }
+#endif
+    return a[EOB+cellIndex(c)];
+}
 uvec2 blockOrigin(uvec2 c){uint s=blkSize(blockAt(c));return (c>>s)<<s;}
 
 uint tileColStart(uint k){return src[IN_TILES+k];}

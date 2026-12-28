@@ -1,19 +1,37 @@
 // One serial arithmetic state per tile. The range is normalized to 15
 // fractional bits. 'code' measures distance from the low end of the interval.
 shared uint dcdf[STAGE==S_RANGE?CDF_WORDS:1u];
-uint cursor,limit,window,available,range_,code,error_;
+// Stage a prefix cooperatively. Large tiles continue directly in the input.
+const uint PREFIX_WORDS=1536u;
+shared uint prefix[STAGE==S_RANGE?PREFIX_WORDS:1u];
+uint cursor,limit,window,available,range_,code,error_,prefixBase;
+uint inputWord(uint at){
+    uint i=at-prefixBase;
+    return i<PREFIX_WORDS?prefix[i]:src[IN_PICTURE+at];
+}
 uint take(uint n){
     if(available<n){
-        for(uint j=0u;j<2u;j++){
-            uint v=cursor<limit?(src[IN_PICTURE+(cursor>>2)]>>(8u*(cursor&3u)))&255u:0u;
-            window=(window<<8)|v;cursor++;
+        // Refill two bytes with one aligned read except at a word boundary.
+        uint at=cursor>>2,v=0u;
+        if(cursor<limit){
+            v=inputWord(at)>>(8u*(cursor&3u));
+            if(cursor+1u==limit)v&=255u;
+            else if((cursor&3u)==3u)v|=inputWord(at+1u)<<8;
         }
+        window=(window<<16)|((v&255u)<<8)|((v>>8)&255u);
+        cursor+=2u;
         available+=16u;
     }
     available-=n;
     return (window>>available)&((1u<<n)-1u);
 }
 uint bypass(uint n){
+    if(n==1u){
+        code=code*2u+take(1u);
+        uint bit=uint(code>=range_);
+        code-=bit*range_;
+        return bit;
+    }
     uint out_=0u;
     for(uint i=0u;i<n;i++){
         code=code*2u+take(1u);
@@ -28,25 +46,96 @@ uint symbol(uint at,uint n){
     uint pc=dcdf[base+(n>>1)]>>(16u*(n&1u)),count=pc&63u;
     uint rate=((pc>>(12u-(count>>4)*3u))&7u)+(n>2u?3u:2u);
     uint upper=range_,lower=0u,s=0u;
-    for(uint i=0u;i<n;i++){
-        uint idx=base+(i>>1),sh=(i&1u)*16u,w=dcdf[idx],f=(w>>sh)&65535u;
+    // Operate on a pair of slots at once. Every distribution has an
+    // aligned final pair containing the count, even when n is even.
+    for(uint i=0u;i<n;i+=2u){
+        uint idx=base+(i>>1),w=dcdf[idx];
+        uvec2 f=uvec2(w&65535u,w>>16);
+        uvec2 cut=((uvec2(floors_[n])>>uvec2(i*4u,i*4u+4u))&15u)*8u;
+        uvec2 bound=(((range_>>8)*((f&~127u)+128u-cut))>>10)<<3;
+        bvec2 below=greaterThanEqual(uvec2(code),range_-bound);
+        if(i+1u==n){below.y=false;bound.y=0u;}
         if(i==s){
-            uint cut=((floors_[n]>>(4u*i))&15u)*8u;
-            uint prob=max((f|127u)+1u,cut)-cut;
-            lower=((range_>>8)*prob>>10)<<3;
-            if(code>=range_-lower){upper=lower;lower=0u;s++;}
+            upper=below.y?bound.y:below.x?bound.x:upper;
+            lower=below.y?0u:below.x?bound.y:bound.x;
+            s+=uint(below.x)+uint(below.y);
         }
-        f=i<s?f+((32768u-f)>>rate):f-(f>>rate);
-        dcdf[idx]=bitfieldInsert(w,f,int(sh),16);
+        f=mix(f-(f>>rate),f+((32768u-f)>>rate),below);
+        dcdf[idx]=f.x|((i+1u==n?pc+uint(count<32u):f.y)<<16);
     }
-    if(count<32u)dcdf[base+(n>>1)]+=1u<<(16u*(n&1u));
+    if((n&1u)==0u && count<32u)dcdf[base+(n>>1)]++;
     code-=range_-upper;
     range_=upper-lower;
     uint d=15u-log2u(range_);
     code=(code<<d)|take(d);range_<<=d;
     return s;
 }
-uint flag(uint at){return symbol(at,1u);}
+// Binary contexts fit, including their adaptation state, in a single word.
+uint flag(uint at){
+    uint w=dcdf[at>>1],f=w&65535u,pc=w>>16,count=pc&63u;
+    uint rate=((pc>>(12u-(count>>4)*3u))&7u)+2u;
+    uint split=range_-((((range_>>8)*((f&~127u)+64u))>>10)<<3);
+    bool one=code>=split;
+    f=one?f+((32768u-f)>>rate):f-(f>>rate);
+    dcdf[at>>1]=f|((pc+uint(count<32u))<<16);
+    code-=one?split:0u;
+    range_=one?range_-split:split;
+    uint d=15u-log2u(range_);
+    code=(code<<d)|take(d);range_<<=d;
+    return uint(one);
+}
+// High-frequency magnitudes use a four-symbol alphabet. Compute the three
+// boundaries independently and adapt all slots without read-modify-write loops.
+uint magnitude4(uint at){
+    uint a0=dcdf[at>>1],a1=dcdf[(at>>1)+1u],pc=a1>>16,count=pc&63u;
+    uvec3 f=uvec3(a0&65535u,a0>>16,a1&65535u);
+    uint rate=((pc>>(12u-(count>>4)*3u))&7u)+3u;
+    uvec3 cuts=range_-((((range_>>8)*((f&~127u)+uvec3(96,64,32)))>>10)<<3);
+    bvec3 ge=greaterThanEqual(uvec3(code),cuts);
+    uint s=uint(ge.x)+uint(ge.y)+uint(ge.z);
+    uint lo=ge.y?(ge.z?cuts.z:cuts.y):(ge.x?cuts.x:0u);
+    uint hi=ge.y?(ge.z?range_:cuts.z):(ge.x?cuts.y:cuts.x);
+    f=mix(f-(f>>rate),f+((32768u-f)>>rate),ge);
+    dcdf[at>>1]=f.x|(f.y<<16);
+    dcdf[(at>>1)+1u]=f.z|((pc+uint(count<32u))<<16);
+    uint d=15u-log2u(hi-lo);
+    code=((code-lo)<<d)|take(d);range_=(hi-lo)<<d;
+    return s;
+}
+// Low-frequency luma uses five thresholds (floor nibbles 3,6,8,b,e).
+uint magnitude6(uint at){
+    uint w=at>>1,a0=dcdf[w],a1=dcdf[w+1u],a2=dcdf[w+2u],pc=a2>>16,count=pc&63u;
+    uvec4 f=uvec4(a0&65535u,a0>>16,a1&65535u,a1>>16);
+    uint rate=((pc>>(12u-(count>>4)*3u))&7u)+3u,g=a2&65535u;
+    uvec4 cuts=range_-((((range_>>8)*((f&~127u)+uvec4(104,80,64,40)))>>10)<<3);
+    uint last=range_-((((range_>>8)*((g&~127u)+16u))>>10)<<3);
+    bvec4 ge=greaterThanEqual(uvec4(code),cuts);
+    bool end=code>=last;
+    uint s=uint(ge.x)+uint(ge.y)+uint(ge.z)+uint(ge.w)+uint(end);
+    uint lo=ge.z?(ge.w?(end?last:cuts.w):cuts.z):(ge.y?cuts.y:ge.x?cuts.x:0u);
+    uint hi=ge.z?(ge.w?(end?range_:last):cuts.w):(ge.y?cuts.z:ge.x?cuts.y:cuts.x);
+    f=mix(f-(f>>rate),f+((32768u-f)>>rate),ge);
+    g=end?g+((32768u-g)>>rate):g-(g>>rate);
+    dcdf[w]=f.x|(f.y<<16);dcdf[w+1u]=f.z|(f.w<<16);
+    dcdf[w+2u]=g|((pc+uint(count<32u))<<16);
+    uint d=15u-log2u(hi-lo);
+    code=((code-lo)<<d)|take(d);range_=(hi-lo)<<d;
+    return s;
+}
+uint symbol3(uint at){
+    uint w=at>>1,a0=dcdf[w],pc=dcdf[w+1u]&65535u,count=pc&63u;
+    uvec2 f=uvec2(a0&65535u,a0>>16);
+    uint rate=((pc>>(12u-(count>>4)*3u))&7u)+2u;
+    uvec2 cuts=range_-((((range_>>8)*((f&~127u)+uvec2(80,40)))>>10)<<3);
+    bvec2 ge=greaterThanEqual(uvec2(code),cuts);
+    uint lo=ge.y?cuts.y:ge.x?cuts.x:0u;
+    uint hi=ge.y?range_:ge.x?cuts.y:cuts.x;
+    f=mix(f-(f>>rate),f+((32768u-f)>>rate),ge);
+    dcdf[w]=f.x|(f.y<<16);dcdf[w+1u]=pc+uint(count<32u);
+    uint d=15u-log2u(hi-lo);
+    code=((code-lo)<<d)|take(d);range_=(hi-lo)<<d;
+    return uint(ge.x)+uint(ge.y);
+}
 void requireBit(uint v,uint expected){if(v!=expected)error_|=1u;}
 uint splitAt(uvec2 c,uint w,uint h,uvec4 t){
     return flag(C_PART_SPLIT+2u*(partitionContext(c,w,h,t)+4u*max(w,h)));
@@ -85,7 +174,7 @@ uint readIntra(uvec2 c,uint size,uvec4 t){
     uint n=1u<<size;
     uint l=c.x>t.x?blkY(blockAt(c+uvec2(-1,n-1u))):0u;
     uint u=c.y>t.y?blkY(blockAt(c+uvec2(n-1u,-1))):0u;
-    uint idx=symbol(C_INTRA_Y_SET,3u);
+    uint idx=magnitude4(C_INTRA_Y_SET);
     if(idx==0u){
         uint ctx=uint(l>=M_V)+uint(u>=M_V);
         idx=symbol(C_INTRA_Y_IDX0+8u*ctx,7u);
@@ -125,7 +214,22 @@ ivec2 readDiff(){
     if(v.x!=0 && bypass(1u)!=0u)v.x=-v.x;
     return v;
 }
-uint readMode(uvec2 c,uint size,uvec4 t,out uint mv){
+// DRL zero usually resolves at the first spatial neighbour. That candidate
+// cannot be displaced by later duplicate elimination or vector mixing.
+ivec2 readCandidate(uvec2 c,uint n,uvec4 t,uint drl){
+    if(drl==0u){
+        uvec2 l=uvec2(c.x-1u,c.y+n-1u),u=uvec2(c.x+n-1u,c.y-1u);
+        bool left=c.x>t.x && (blockAt(l)&(BLK_INTER|BLK_GOLD))==BLK_INTER;
+        if(left || (c.y>t.y && (blockAt(u)&(BLK_INTER|BLK_GOLD))==BLK_INTER)){
+            ivec2 lo=-(ivec2(c)*2+int(n)*2+4)*32,hi=((ivec2(CW,CH)-ivec2(c))*2+4)*32;
+            return clamp(unpackMv(motionAt(left?l:u)),lo,hi);
+        }
+    }
+    candCount=0u;candSteps=0u;buildCandidates(c,n,t);
+    return cand[drl];
+}
+uint readMode(uvec2 c,uint size,uvec4 t,out uint mv,out uint pred){
+    pred=0u;
     uint n=1u<<size;
     mv=0u;
     if(!isInter())return readIntra(c,size,t);
@@ -141,14 +245,14 @@ uint readMode(uvec2 c,uint size,uvec4 t,out uint mv){
     uint ref=b&(BLK_INTER|BLK_GOLD),top=0u,left=0u;
     if(c.y>t.y)top=matchMode(c-uvec2(0,1),ref)|matchMode(uvec2(c.x+n-1u,c.y-1u),ref);
     if(c.x>t.x)left=matchMode(c-uvec2(1,0),ref)|matchMode(uvec2(c.x-1u,c.y+n-1u),ref);
-    uint ctx=(top&1u)+(left&1u)+((top|left)&2u),mode=symbol(C_INTER_MODE+4u*ctx,2u);
-    a[PRED+cellIndex(c)]=mode;
+    uint ctx=(top&1u)+(left&1u)+((top|left)&2u),mode=symbol3(C_INTER_MODE+4u*ctx);
+    pred=mode;
+    if(!CACHE_TILE)a[PRED+cellIndex(c)]=mode;
     if(mode!=P_GLOBAL){
         if((b&BLK_GOLD)!=0u)error_|=8u;
         uint drl=0u;
         while(drl<MAX_DRL && flag(C_DRL_IDX+2u*(drl*5u+ctx))!=0u)drl++;
-        candCount=0u;candSteps=0u;buildCandidates(c,n,t);
-        ivec2 v=cand[drl];
+        ivec2 v=readCandidate(c,n,t,drl);
         if(mode==P_NEW)v+=2*readDiff();
         mv=packMv(v);
     }

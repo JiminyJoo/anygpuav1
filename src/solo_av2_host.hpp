@@ -158,7 +158,7 @@ public:
     void open();
     void setRate(uint32_t kbps) { opt.kbps = kbps; }
     void forceKey(uint32_t frame) { gopStart = frame; }
-    // Decode uses the same command pool and mapped buffers, with one in-flight frame.
+    // Decode uses the same command pool and mapped buffers, with a separate fence per slot.
     Push decodeParams{};
     size_t packetBytes = 0;
     bool download = true;
@@ -377,7 +377,7 @@ void Encoder::createPipelines() {
     VkSpecializationInfo spec[STAGES];
     std::vector<VkComputePipelineCreateInfo> infos;
     for (uint32_t s = 0; s < STAGES; s++) {
-        const uint32_t v[8] = {s, opt.w, opt.h, cols, rows, STAGE_LANES[s], opt.tools, s == RANGE && opt.scalar ? 1u : 0u};
+        const uint32_t v[8] = {s, opt.w, opt.h, cols, rows, opt.decode && s == RANGE ? 32u : STAGE_LANES[s], opt.tools, s == RANGE && opt.scalar ? 1u : 0u};
         std::memcpy(values[s], v, sizeof v);
         spec[s] = {8, entries, sizeof v, values[s]};
         VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
@@ -504,6 +504,12 @@ void Encoder::record(Slot& s, uint32_t frame) {
     };
     const VkPipelineStageFlags CS = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, TR = VK_PIPELINE_STAGE_TRANSFER_BIT;
     const VkAccessFlags RW = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    // A retired slot owns its input buffers. Upload ahead of the arena
+    // dependency, allowing a transfer while the previous frame computes.
+    if (!opt.decode) {
+        const VkBufferCopy copy{0, 0, s.staging.size};
+        vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 1, &copy);
+    }
     // The previous frame may still be running: the arena is shared.
     barrier(CS | TR, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, CS | TR,
         RW | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -521,8 +527,8 @@ void Encoder::record(Slot& s, uint32_t frame) {
             {IN_PICTURE * 4, IN_PICTURE * 4, (packetBytes + 3) & ~size_t(3)}
         };
         vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 2, copies);
-    } else {
-        const VkBufferCopy copy{0, 0, opt.decode ? IN_PICTURE * 4 + ((packetBytes + 3) & ~size_t(3)) : s.staging.size};
+    } else if (opt.decode) {
+        const VkBufferCopy copy{0, 0, IN_PICTURE * 4 + ((packetBytes + 3) & ~size_t(3))};
         vkCmdCopyBuffer(s.cmd, s.staging.buffer, s.input.buffer, 1, &copy);
     }
     barrier(TR, VK_ACCESS_TRANSFER_WRITE_BIT, CS, RW);
@@ -545,15 +551,16 @@ void Encoder::record(Slot& s, uint32_t frame) {
     if (opt.decode) {
         push = decodeParams;
         run(BEGIN, 1);
-        run(RANGE, tiles);
-        run(COEFS, pw / 8, ph / 8);
-        if (push.inter) run(INTER, x32, y32);
+        run(RANGE, tiles); stamp(RANGE);
+        run(COEFS, pw / 8, ph / 8); stamp(COEFS);
+        if (push.inter) { run(INTER, x32, y32); stamp(INTER); }
         for (uint32_t w = 0; w < waves; w++) run(INTRA, std::min(unitsHigh, w / 2 + 1), tiles, w);
+        stamp(INTRA);
         if (opt.tools & 1) {
             runLinear(DEBLOCK, frameWords / 4);
-            runLinear(DEBLOCK, frameWords / 4, 1);
+            runLinear(DEBLOCK, frameWords / 4, 1); stamp(DEBLOCK);
         }
-        if ((opt.tools & 3) != 1) run(CDEF, pw / 64, ph / 64);
+        if ((opt.tools & 3) != 1) { run(CDEF, pw / 64, ph / 64); stamp(CDEF); }
         if ((opt.tools & 16) && !(push.pos & 15)) runLinear(INGEST, frameWords, 1);
         barrier(CS, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT | TR,
                 VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);

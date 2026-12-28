@@ -29,7 +29,7 @@ trap 'rm -f -- "$probe"' EXIT
 int main() { uint32_t count=0; return vkEnumerateInstanceLayerProperties(&count,nullptr); }
 CPP
 
-for file in build/{solo.spv,solo_v2.spv,solo_v2_dp4a.spv,av1_tables.bin,av1_tables_v2.bin}; do
+for file in build/{solo.spv,solo_v2.spv,solo_v2_dp4a.spv,solo_v2_ext.spv,av1_tables_v2_ext.bin,av1_tables.bin,av1_tables_v2.bin}; do
     if [[ ! -s "$file" ]]; then rebuild=1; fi
 done
 if (( rebuild )); then

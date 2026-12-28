@@ -4,7 +4,14 @@
 #ifdef SOLO_DP4A
 #include "solo_dot.glsl"
 #endif
+#ifdef SOLO_EXT_FMT
+layout(constant_id=11) const uint formatBits=1;
+const uint DEPTH_SHIFT=(formatBits&1)*2,SSX=(formatBits>>1)&1,SSY=(formatBits>>2)&1;
+const int MAX_PX=(256<<DEPTH_SHIFT)-1,TX_LIMIT=32768<<DEPTH_SHIFT;
+#include "av1_tables_v2_ext.glsl"
+#else
 #include "av1_tables_v2.glsl"
+#endif
 // Standalone 8-bit 4:2:0 AV1, balanced multi-SB tiles. No CPU symbol tape.
 // Q15 byte normalization follows av1gpu/entenc.h. See docs/solo-notices.md.
 layout(local_size_x=64,local_size_x_id=3) in;
@@ -29,7 +36,11 @@ layout(set=0,binding=1,std430) buffer Device { uint a[]; };
 layout(set=0,binding=1,std430) coherent buffer SharedDevice { uint shared_a[]; };
 layout(set=0,binding=2,std430) readonly buffer InputData { uint src[]; };
 layout(push_constant) uniform Args { uint w,height,frame,count,stage,q,limit,trace,gop,lanes,zone,flags,kbps; } p;
+#ifdef SOLO_EXT_FMT
+const uint SRC=3000000,OUT=840000,RECON=6200000;
+#else
 const uint SRC=32768,OUT=840000,RECON=1500000;
+#endif
 
 // Device layout in uint32 words. Morton indices address 8x8 cells within
 // each SB. A full 16x16 owns four consecutive coefficient and tape slots.
@@ -42,12 +53,20 @@ const uint CELLS=32768,MV=META,EOB=MV+CELLS,SHAPE=EOB+CELLS,MODE=SHAPE+CELLS;
 const uint PRED=MODE+CELLS,COUNTS=PRED+CELLS,COEFF=COUNTS+CELLS;
 // Worst 8x8 leaf: 96 coefficients x (base + 4 BR + sign + escape)
 // plus partition, mode/MV and EOB syntax. End < 128 MiB.
+#ifdef SOLO_EXT_FMT
+const uint TAPE=COEFF+CELLS*192,SLOT=1440;
+#else
 const uint TAPE=COEFF+CELLS*96,SLOT=752;
+#endif
 // Compact per-job headers, double-buffered frame CDFs and diagonal work lists.
 const uint INLINE_TAPE=TAPE+CELLS*SLOT,INTRA=INLINE_TAPE+8*8704;
 const uint PREV_CDF=INTRA+CELLS,LISTS=PREV_CDF+4096,INDIRECT=LISTS+48*768;
 const uint SB_MASK=INDIRECT+48*3;
+#ifdef SOLO_EXT_FMT
+const uint ACTIVITY=SB_MASK+1024,REF_ID=ACTIVITY+512,GOLDEN=228u<<18;
+#else
 const uint ACTIVITY=SB_MASK+1024,REF_ID=ACTIVITY+512,GOLDEN=128u<<18;
+#endif
 const uint ROUTE=REF_ID+CELLS,PARENT=ROUTE+CELLS;
 const uint SPLIT_INDIRECT=CTRL+24,CHILD_INDIRECT=CTRL+27,WIDE_INDIRECT=CTRL+30;
 const uint SPLIT_JOBS=PARENT+CELLS,CHILD_JOBS=SPLIT_JOBS+8192,WIDE_JOBS=CHILD_JOBS+8192;
@@ -159,6 +178,12 @@ uint syntaxJobs(){return split8() && inter()?p.w/8*(p.height/8):jobCount();}
 uvec2 syntaxJob(uint id){return split8() && inter()?uvec2(id%(p.w/8),id/(p.w/8)):job(id);}
 uint packMV(ivec2 v){return (uint(v.x)&65535)|(uint(v.y)<<16);}
 ivec2 unpackMV(uint v){return ivec2(int(v<<16)>>16,int(v)>>16);}
+#ifdef SOLO_EXT_FMT
+#include "solo_v2_format.glsl"
+#define SOURCE_WORD(i) meWord((i)-SRC)
+#else
+#define SOURCE_WORD(i) src[i]
+#endif
 #include "solo_v2_me.glsl"
 #include "solo_v2_route.glsl"
 #include "solo_v2_tx.glsl"
@@ -378,11 +403,31 @@ void header(uint lane){
         put(0x0a);sz=cursor++; // sequence header
         // Level 5.0 main tier covers up to 64 tiles / eight columns
         // and the full supported 1920x1088 at 60 fps, 8 Mbps.
-        bits(0,5);bits(0,19);bits(12,5);bits(0,1);
+#ifdef SOLO_EXT_FMT
+        uint profile=SSY!=0?0:SSX==0?1:2;
+        bits(profile,3);bits(0,2);
+#else
+        bits(0,5);
+#endif
+        bits(0,19);bits(12,5);bits(0,1);
+#ifdef SOLO_EXT_FMT
+        bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1-(p.limit>>8),11);
+#else
         bits(10,4);bits(10,4);bits(p.w-1,11);bits(p.height-1,11);
+#endif
         bits(uint(filters())<<1,14); // frame ID, 64 SB, intra, inter, screen, superres, CDEF, restoration
+#ifdef SOLO_EXT_FMT
+        bits(formatBits&1,1);
+        if(profile==2 && DEPTH_SHIFT!=0)bits(0,1);
+        if(profile!=1)bits(0,1);
+        bits(1,1);bits(1,8);bits(1,8);bits(1,8);
+        bits(0,1); // limited range, subsampling implied by profile
+        if(SSX+SSY==2)bits(0,2);
+        bits(0,2);bits(1,1);alignByte();
+#else
         bits(0,2);bits(1,1);bits(1,8);bits(1,8);bits(1,8); // limited BT.709
         bits(0,5);bits(1,1);alignByte();
+#endif
         uint stop=cursor;cursor=sz;put(stop-sz-1);cursor=stop;
         }
         put(0x32);sz=cursor;cursor+=3;

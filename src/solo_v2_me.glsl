@@ -94,7 +94,7 @@ void finishFrame(uint bytes){
     }
 }
 uint sampleRef(uint pos){return (a[previous()+pos/4]>>((pos&3)*8))&255;}
-uint sampleSrc(uint pos){return (src[SRC+pos/4]>>((pos&3)*8))&255;}
+uint sampleSrc(uint pos){return (SOURCE_WORD(SRC+pos/4)>>((pos&3)*8))&255;}
 // Each invocation reduces 8x4 source and reference pixels. The half-size
 // pictures hold four pixels per word, the quarter-size ones a single pixel.
 void pyramid(uint id){
@@ -106,8 +106,8 @@ void pyramid(uint id){
         for(uint j=0;j<2;j++){
             uint pos=(y*4+j*2)*(p.w/4)+2*x,word=0;
             [[unroll]] for(uint k=0;k<2;k++){
-                uint u=t==0?src[SRC+pos+k]:a[previous()+pos+k];
-                uint v=t==0?src[SRC+pos+k+p.w/4]:a[previous()+pos+k+p.w/4];
+                uint u=t==0?SOURCE_WORD(SRC+pos+k):a[previous()+pos+k];
+                uint v=t==0?SOURCE_WORD(SRC+pos+k+p.w/4):a[previous()+pos+k+p.w/4];
                 uint z=(u&0xff00ff)+(v&0xff00ff)+((u>>8)&0xff00ff)+((v>>8)&0xff00ff);
                 z=(z+0x20002)>>2;
                 word|=((z&255)|((z>>8)&0xff00))<<(16*k);
@@ -373,10 +373,10 @@ void refine(uint id,uint lane){
     uint row=lane/8,col=lane%8;
     if(row<uint(n/2) && col<uint(n/2)){
         uint x=(col/2)*4+(col&1),pos=(xy.y+row*2)*p.w+xy.x+x;
-        srcPairs[lane]=(src[SRC+pos/4]>>((pos&1)*8))&0xff00ff;
+        srcPairs[lane]=(SOURCE_WORD(SRC+pos/4)>>((pos&1)*8))&0xff00ff;
         if(qualityPlus()){
             uint pos1=pos+p.w;
-            srcPairs[64+lane]=(src[SRC+pos1/4]>>((pos1&1)*8))&0xff00ff;
+            srcPairs[64+lane]=(SOURCE_WORD(SRC+pos1/4)>>((pos1&1)*8))&0xff00ff;
         }
     }
     barrier();

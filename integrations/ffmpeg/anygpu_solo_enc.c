@@ -47,6 +47,12 @@ static av_cold int anygpu_solo_init(AVCodecContext *avctx)
 
     solo_config_default(&cfg);
     cfg.device_index = (uint32_t)ctx->gpu;
+    cfg.bit_depth = (avctx->pix_fmt == AV_PIX_FMT_YUV420P10LE || avctx->pix_fmt == AV_PIX_FMT_P010LE ||
+                     avctx->pix_fmt == AV_PIX_FMT_YUV422P10LE || avctx->pix_fmt == AV_PIX_FMT_YUV444P10LE) ? 10 : 8;
+    cfg.chroma_format = (avctx->pix_fmt == AV_PIX_FMT_YUV444P || avctx->pix_fmt == AV_PIX_FMT_YUV444P10LE) ? 444 :
+                        (avctx->pix_fmt == AV_PIX_FMT_YUV422P || avctx->pix_fmt == AV_PIX_FMT_YUV422P10LE) ? 422 : 420;
+    avctx->profile = cfg.chroma_format == 420 ? AV_PROFILE_AV1_MAIN :
+                     cfg.chroma_format == 444 ? AV_PROFILE_AV1_HIGH : AV_PROFILE_AV1_PROFESSIONAL;
     cfg.width  = (uint32_t)avctx->width;
     cfg.height = (uint32_t)avctx->height;
 
@@ -141,13 +147,13 @@ static int anygpu_solo_encode(AVCodecContext *avctx, AVPacket *avpkt,
 
     force_key = (frame->pict_type == AV_PICTURE_TYPE_I);
 
-    if (frame->format == AV_PIX_FMT_NV12) {
-        ret = solo_encode_nv12(ctx->enc,
+    if (frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE) {
+        ret = (frame->format == AV_PIX_FMT_P010LE ? solo_encode_p010 : solo_encode_nv12)(ctx->enc,
                                frame->data[0], frame->linesize[0],
                                frame->data[1], frame->linesize[1],
                                force_key, &pkt, err, sizeof(err));
     } else {
-        ret = solo_encode_i420(ctx->enc,
+        ret = solo_encode_planar(ctx->enc,
                                frame->data[0], frame->linesize[0],
                                frame->data[1], frame->linesize[1],
                                frame->data[2], frame->linesize[2],
@@ -219,7 +225,8 @@ const FFCodec ff_anygpu_solo_av1_encoder = {
     .close          = anygpu_solo_close,
     .p.capabilities = AV_CODEC_CAP_DR1,
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
-    CODEC_PIXFMTS(AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12),
+    CODEC_PIXFMTS(AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE,
+                  AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10LE),
     .color_ranges   = AVCOL_RANGE_MPEG,
     .p.priv_class   = &anygpu_solo_class,
     .defaults       = anygpu_solo_defaults,

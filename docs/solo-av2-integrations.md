@@ -22,7 +22,7 @@ AV1にも `.obu` ファイルがあります。ランチャーはAV2用です。
 
 ## 復号の選択
 
-既定では NASM で最適化した dav2d を 4 スレッドで動かす。この PC で 1080p60、8 Mbps の映像を 10 秒間再生したとき、ffplay の平均 CPU 使用率は既定で 3.14%、RTX 5070 Ti での Vulkan 復号で 5.06% だった。Vulkan 版も同じランチャーで選べる。設定は現在の PowerShell セッション内で有効。
+既定は NASM 版 dav2d の 4 スレッド。AV2-4 で同じ 1080p60、8 Mbps、600 枚の映像を実際に ffplay で表示したとき、平均 CPU 使用率は既定で 3.61%、RTX 5070 Ti の Vulkan 復号で 4.84% だった。250 ms 区間での最大はそれぞれ 10.15%、8.18%。平均 CPU が低い既定を維持した。Vulkan 版も同じランチャーで選べる。設定は現在の PowerShell セッション内で有効。
 
 ```powershell
 $env:SOLO_AV2_DEC = "gpu"
@@ -33,7 +33,7 @@ $env:SOLO_AV2_THREADS = "4"
 .\build\av2-player\play_av2.cmd "D:\Videos\capture.mp4"
 ```
 
-Vulkan 版は初回のパイプライン作成に時間がかかる。連続計測でキャッシュを再利用する場合は `SOLO_AV2_DEC_CACHE` に書き込み可能なローカルの専用ファイルを指定する。複数プロセス間で同じファイルに同時に書き込まないこと。FFmpeg に渡すため GPU の復号画像を I420 で読み戻す。SDL が対応していれば YUV テクスチャで表示する。色指定のない映像はリミテッドレンジ、720 ライン以上は BT.709、それ未満は SMPTE 170M として扱う。
+AV2-4 の Vulkan 版は最大 2 枚を順に投入し、古い順に I420 を取り出す。キーフレーム境界とファイル末尾では残った画像を回収する。エラー時に CPU で再復号する場合も、表示済みの画像だけを飛ばす。初回のパイプライン作成には時間がかかる。連続計測でキャッシュを再利用する場合は `SOLO_AV2_DEC_CACHE` に書き込み可能なローカルの専用ファイルを指定する。複数プロセス間で同じファイルに同時に書き込まないこと。SDL が対応していれば YUV テクスチャで表示する。色指定のない映像はリミテッドレンジ、720 ライン以上は BT.709、それ未満は SMPTE 170M として扱う。
 
 FFmpeg からは入力の前に `-c:v anygpu_solo_av2_dec`、ffplay からは `-vcodec anygpu_solo_av2_dec` を指定する。Solo の範囲外の構文や Vulkan 初期化失敗では dav2d に自動で切り替わる。検証専用の `SOLO_AV2_REQUIRE_GPU=1` は切り替えを禁止し、`SOLO_AV2_FORCE_FALLBACK=17` は 0 起算の 17 枚目に切り替えを要求する。通常の再生ではどちらも環境変数から削除する。
 
@@ -105,4 +105,4 @@ The C API in `src/solo_av2_api.h` returns one complete temporal unit per frame. 
 
 FFmpegのパッチは `build/ffmpeg-solo-src` に適用し、MinGW用オブジェクトを `build/ffmpeg-mingw`、静的dav2dを `build/dav2d-mingw` に作成します。MP4は[AOMediaのAV2バインディング草案](https://aomediacodec.github.io/av2-isobmff/main/index.html)を参照し、サンプル内の区切りを省略して読み出し時に復元します。検証範囲はSoloの単層8-bit 4:2:0とAACです。外部の任意のAV2ファイル、多層映像、他社プレーヤーとの互換性や規格適合認証は対象外です。
 
-[検証結果](../results/solo-av2-integrations/report.md) ・ [AV2第三者表示](solo-av2-notices.md) ・ [AV1第三者表示](solo-notices.md)
+[AV2-4 の測定結果](../results/solo-av2-phase4/report.md) ・ [統合試験の手順](../results/solo-av2-integrations/report.md) ・ [AV2第三者表示](solo-av2-notices.md) ・ [AV1第三者表示](solo-notices.md)

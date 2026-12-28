@@ -74,7 +74,7 @@ void decide(uint id,uint lane){
     uvec2 own=uvec2(a[MV+idx],a[REF_ID+idx]);
     uint cost=a[FILTER+idx+1],sharp=0;
     ivec2 v=unpackMV(own.x);
-    source[lane]=src[SRC+(uint(xy.y)+lane/4)*(p.w/4)+uint(xy.x)/4+lane%4];
+    source[lane]=SOURCE_WORD(SRC+(uint(xy.y)+lane/4)*(p.w/4)+uint(xy.x)/4+lane%4);
     // Residuals this small vanish in the quantizer with either filter.
     if(!lowLatency() && cost>=step/2 && ((v.x|v.y)&3)!=0){
         // SAD of both filters on every other column of the middle rows.

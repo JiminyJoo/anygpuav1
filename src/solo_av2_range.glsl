@@ -224,13 +224,17 @@ void rangeCode(){
             if(role==2u && f==0u && cycle>=2u){
                 uint n=sizes_[mid],o=mid*FEED,to=(mid&1u)*FEED;
                 at&=31u;
-                for(uint i=0u;i<n;i++){
-                    uint t=feed[o+i];
-                    steps_[to+i]=r|(at<<16);
-                    uint h=r>>8,x=(t>>30)!=0u?r:((h*(t>>15))>>7)&~7u;
-                    x-=((h*(t&32767u))>>7)&~7u;
-                    uint d=142u-(floatBitsToUint(float(x))>>23);
-                    r=(t>>31)!=0u?r:x<<d;at+=(t>>31)!=0u?(t>>26)&31u:d;
+                for(uint j=0u;j<n;j+=4u){
+                    [[unroll]] for(uint k=0u;k<4u;k++){
+                        uint i=j+k;
+                        if(i>=n)break;
+                        uint t=feed[o+i];
+                        steps_[to+i]=r|(at<<16);
+                        uint h=r>>8,x=(t>>30)!=0u?r:((h*(t>>15))>>7)&~7u;
+                        x-=((h*(t&32767u))>>7)&~7u;
+                        uint d=142u-(floatBitsToUint(float(x))>>23);
+                        r=(t>>31)!=0u?r:x<<d;at+=(t>>31)!=0u?(t>>26)&31u:d;
+                    }
                 }
                 ends_[mid]=at;
             }

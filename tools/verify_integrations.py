@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end verification of Solo core, OBS plugin, FFmpeg encoder, and AviUtl2 .auo2 plugin."""
 import hashlib
+import json
+import tempfile
 import os
 import pathlib
 import shutil
@@ -75,6 +77,59 @@ def parse_obus(pkt: bytes):
         out.append((obu_type, pkt[pos : pos + sz]))
         pos += sz
     return out
+
+
+def extended(ff, probe, obs, host, module):
+    # Use a private copy of the plugin so the test never writes a user's INI.
+    decoder = find_decode_ffmpeg()
+    assert decoder, "external FFmpeg required"
+    env = dict(os.environ, SOLO_DIR=str(ROOT), SOLO_AUO2_QUIET="1", SOLO_FFMPEG=str(ff))
+    with tempfile.TemporaryDirectory(dir=BUILD) as folder:
+        tmp = pathlib.Path(folder)
+        local = tmp / module.name
+        shutil.copy2(module, local)
+        def check(path, pixel, profile):
+            stream = json.loads(run([probe, "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=profile,pix_fmt,width,height,extradata",
+                "-show_data", "-of", "json", path]).stdout)["streams"][0]
+            assert (stream["width"],stream["height"]) == (192,104)
+            for dec in ("libdav1d","libaom-av1"):
+                run([decoder,"-v","error","-xerror","-c:v",dec,"-i",path,"-map","0:v:0","-f","null","-"])
+            meta = json.loads(run(["ffprobe","-v","error","-select_streams","v:0","-show_entries",
+                                   "stream=pix_fmt,profile","-of","json",path]).stdout)["streams"][0]
+            assert meta["pix_fmt"] == pixel and meta["profile"] == ("Main","High","Professional")[profile], meta
+            if path.suffix != ".ivf":
+                header = bytes.fromhex(stream["extradata"].split(":",1)[1].strip()[:9].replace(" ",""))
+                flags = (64 if "10" in pixel else 0) | (12 if profile==0 else 8 if profile==2 else 0)
+                assert header == bytes([129, (profile << 5) | 12, flags, 0]), header.hex()
+
+        for index, (pixel, profile, obs_fmt) in enumerate([
+            ("yuv420p10le",0,"p010"), ("yuv422p",2,"i422"), ("yuv422p10le",2,None),
+            ("yuv444p",1,"i444"), ("yuv444p10le",1,None)], 1):
+            raw = tmp/"input.yuv"
+            run([decoder,"-v","error","-y","-f","lavfi","-i","testsrc2=s=192x104:r=60",
+                 "-frames:v","5","-pix_fmt",pixel,raw])
+            args = [ff,"-v","error","-y","-f","rawvideo","-s","192x104","-framerate","60","-pix_fmt"]
+            enc = ["-c:v","anygpu_solo_av1","-b:v","8M","-g","120"]
+            for ext in ("mp4","mkv","ivf"):
+                out = tmp/("ff."+ext)
+                run([*args,pixel,"-i",raw,*enc,out],env=env)
+                check(out,pixel,profile)
+            if obs_fmt:
+                if obs_fmt=="p010":
+                    p010=tmp/"p010.yuv"
+                    run([decoder,"-v","error","-f","rawvideo","-s","192x104","-pix_fmt",pixel,
+                         "-i",raw,"-pix_fmt","p010le",p010])
+                    raw=p010
+                    run([*args,"p010le","-i",raw,*enc,tmp/"p010.ivf"],env=env)
+                    assert parse_ivf(tmp/"p010.ivf")[1] == parse_ivf(out)[1]
+                run([obs,raw,tmp/"obs.ivf","192","104","5","0","8000",obs_fmt],env=env)
+                assert [parse_obus(x) for x in parse_ivf(tmp/"obs.ivf")[1]] == [parse_obus(x) for x in parse_ivf(out)[1]]
+            local.with_suffix(".ini").write_text(f"[SoloAV1]\npixel_format={index}\nwarmup=0\n")
+            target=tmp/("avi."+("ivf","mp4","mkv")[index%3])
+            run([host,local,raw,target,"192","104","5"],env=env)
+            check(target,pixel,profile)
+            print("CHECK extended",pixel,"PASS",flush=True)
 
 
 def main():
@@ -200,6 +255,8 @@ def main():
             print(f"CHECK [libdav1d + libaom-av1 decode via {dec_ff}]: ALL 5 CONTAINERS PASS")
         else:
             print("Note: external libdav1d/libaom ffmpeg not found; skipped external decode")
+
+        extended(ff_exe, fp_exe, obs_test, auo_host, auo_dll)
 
         # 8. Confirm deps/FFmpeg & deps/obs-studio are git-clean
         for dep in ["deps/FFmpeg", "deps/obs-studio"]:

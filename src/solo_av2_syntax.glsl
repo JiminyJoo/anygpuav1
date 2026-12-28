@@ -117,6 +117,9 @@ uvec2 neighbours(uvec2 c,uint n,uvec4 tile){
 int refVote(uint b){return (b&BLK_INTER)==0u?0:(b&BLK_GOLD)!=0u?-1:1;}
 uint matchMode(uvec2 c,uint ref){
     if((blockAt(c)&(BLK_INTER|BLK_GOLD))!=ref)return 0u;
+#ifdef AV2_DECODER
+    if(CACHE_TILE)return ((tileMeta[cachedIndex(c)].x>>13)&3u)==P_NEW?3u:1u;
+#endif
     return (a[PRED+cellIndex(blockOrigin(c))]&3u)==P_NEW?3u:1u;
 }
 void putInterModes(uvec2 c,uint b,uvec4 tile){
@@ -189,7 +192,7 @@ uint edgeCoded(uint pl,uvec2 c,uint n,bool above){
     uint sh=pl==1u?11u:20u,any_=0u;
     for(uint k=0u;k<n;k++){
         uvec2 q=above?uvec2(c.x+k,c.y-1u):uvec2(c.x-1u,c.y+k);
-        any_|=(a[EOB+cellIndex(q)]>>sh)&511u;
+        any_|=(eobAt(q)>>sh)&511u;
     }
     return any_!=0u?1u:0u;
 }

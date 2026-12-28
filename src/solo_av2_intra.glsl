@@ -5,6 +5,7 @@ const uint IN_=STAGE==S_INTRA?1u:0u;
 // Planes are packed as Y 16x16, U 8x8, V 8x8.
 shared int iSrc[IN_*384u+1u],iRec[IN_*768u+1u],iLev[IN_*768u+1u],iWork[IN_*384u+1u],iPred[IN_*384u+1u];
 shared int iTop[IN_*3u*20u+1u],iLeft[IN_*3u*20u+1u],iCorner[IN_*3u+1u];
+shared int iDc[3];
 shared uint iCost[IN_*14u+1u],iMode[IN_*2u+1u],iEob[IN_*3u+1u],iDist,iBits;
 shared uint iEobs[IN_*24u+1u],iModes[IN_*16u+1u],iTotal[IN_*2u+1u],iNeighbour;
 
@@ -51,17 +52,16 @@ int neighbour(uint pl,ivec2 unit,int x,int y){
     }
     return pixel(F_REC,pl,uint(x),uint(y));
 }
-int satd4(int d[16]){
-    for(int k=0;k<4;k++){
-        int s=d[4*k]+d[4*k+1],t=d[4*k]-d[4*k+1],u=d[4*k+2]+d[4*k+3],v=d[4*k+2]-d[4*k+3];
-        d[4*k]=s+u;d[4*k+1]=t+v;d[4*k+2]=s-u;d[4*k+3]=t-v;
-    }
-    int sum=0;
-    for(int k=0;k<4;k++){
-        int s=d[k]+d[k+4],t=d[k]-d[k+4],u=d[k+8]+d[k+12],v=d[k+8]-d[k+12];
-        sum+=abs(s+u)+abs(t+v)+abs(s-u)+abs(t-v);
-    }
-    return (sum+1)>>1;
+ivec4 whtRow(ivec4 row){
+    ivec4 pairs=row.xxzz+row.yyww*ivec4(1,-1,1,-1);
+    return pairs.xyxy+pairs.zwzw*ivec4(1,1,-1,-1);
+}
+uint satd4(ivec4 x0,ivec4 x1,ivec4 x2,ivec4 x3){
+    ivec4 a=whtRow(x0),b=whtRow(x1),c=whtRow(x2),d=whtRow(x3);
+    // |x+y| + |x-y| = 2 max(|x|, |y|). The factor two cancels
+    // the conventional 4x4 SATD scale.
+    ivec4 z=max(abs(a+b),abs(c+d))+max(abs(a-b),abs(c-d));
+    return uint(z.x+z.y+z.z+z.w);
 }
 
 void loadEdges(uint lane,uvec2 cell,uvec2 at,int n,bool hasTop,bool hasLeft,bool aboveRight,bool belowLeft,bool leftReady){
@@ -102,21 +102,28 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
     if(lane<3u)iEob[lane]=0u;
     if(lane==0u){iDist=0u;iBits=0u;}
     barrier();
-    // Mode costs. A lane owns one 4x4 block and walks all modes, so that lanes
-    // run the same predictor at the same time: luma blocks, then chroma.
-    uint side=uint(n)/4u,half_=side/2u,lumaTasks=side*side;
-    if(lane<lumaTasks+half_*half_*2u){
-        bool luma=lane<lumaTasks;
-        uint r=luma?lane:lane-lumaTasks,pl=luma?0u:1u+(r&1u),s=luma?side:half_,sh=luma?0u:1u,w=planeWidth(pl);
+    if(lane<3u)iDc[lane]=edgeAverage(lane,lane==0u?n:n/2,hasTop,hasLeft);
+    barrier();
+    // Split the work among two 32-lane groups. All lanes in each group
+    // evaluate the same mode, avoiding divergent predictor selection.
+    uint side=uint(n)/4u,half_=side/2u,lumaTasks=side*side,task=lane&31u;
+    if(task<lumaTasks+half_*half_*2u){
+        bool luma=task<lumaTasks;
+        uint r=luma?task:task-lumaTasks,pl=luma?0u:1u+(r&1u),s=luma?side:half_,sh=luma?0u:1u,w=planeWidth(pl);
         if(!luma)r>>=1;
         ivec2 q=ivec2(r%s,r/s)*4;
-        int m=n>>sh,dc=edgeAverage(pl,m,hasTop,hasLeft),px[16];
+        int m=n>>sh,dc=iDc[pl];
         uint org=planeOffset(pl)+((b.y>>sh)+uint(q.y))*w+(b.x>>sh)+uint(q.x);
-        [[unroll]] for(uint k=0u;k<16u;k++)px[k]=iSrc[org+(k>>2)*w+(k&3u)];
-        for(uint mode=0u;mode<INTRA_MODES;mode++){
-            int d[16];
-            [[unroll]] for(int k=0;k<16;k++)d[k]=px[k]-intraPixel(mode,pl,q.x+(k&3),q.y+(k>>2),m,hasTop,hasLeft,dc);
-            atomicAdd(iCost[(luma?0u:INTRA_MODES)+mode],uint(satd4(d)));
+        ivec4 px[4];
+        [[unroll]] for(uint y=0u;y<4u;y++){
+            uint o=org+y*w;
+            px[y]=ivec4(iSrc[o],iSrc[o+1u],iSrc[o+2u],iSrc[o+3u]);
+        }
+        for(uint mode=lane>>5;mode<INTRA_MODES;mode+=2u){
+            ivec4 d[4];
+            [[unroll]] for(int y=0;y<4;y++)
+                [[unroll]] for(int x=0;x<4;x++)d[y][x]=px[y][x]-intraPixel(mode,pl,q.x+x,q.y+y,m,hasTop,hasLeft,dc);
+            atomicAdd(iCost[(luma?0u:INTRA_MODES)+mode],satd4(d[0],d[1],d[2],d[3]));
         }
     }
     barrier();
@@ -124,8 +131,8 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
         uint lambda=lambdaSAD(dq),best=0xffffffffu,pick=0u;
         for(uint m=0u;m<INTRA_MODES;m++){
             if(!leftReady && (m==M_SMOOTH || m==M_SMOOTH_V))continue;
-            // V and H cost less next to other directional blocks; keep it flat.
-            uint c=iCost[m]*256u+lambda*(m==M_DC?1u:m<M_V?3u:4u);
+            // Price the two axis predictors close to the front of the mode list.
+            uint c=iCost[m]*256u+lambda*(m==M_DC?1u:m<M_V?3u:2u);
             if(c<best){best=c;pick=m;}
         }
         iMode[0]=pick;
@@ -141,14 +148,12 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
     barrier();
     // Prediction and residual.
     uint area=uint(n*n);
-    int dcs[3];
-    for(uint pl=0u;pl<3u;pl++)dcs[pl]=edgeAverage(pl,pl==0u?n:n/2,hasTop,hasLeft);
     for(uint t=lane;t<area*3u/2u;t+=GX){
         uint pl=t<area?0u:t<area*5u/4u?1u:2u,sh=pl==0u?0u:1u;
         uint r=pl==0u?t:t-area-(pl-1u)*area/4u;
         int m=n>>sh,x=int(r)%m,y=int(r)/m;
         uint w=planeWidth(pl),pos=planeOffset(pl)+((b.y>>sh)+uint(y))*w+(b.x>>sh)+uint(x);
-        int v=intraPixel(iMode[min(pl,1u)],pl,x,y,m,hasTop,hasLeft,dcs[pl]);
+        int v=intraPixel(iMode[min(pl,1u)],pl,x,y,m,hasTop,hasLeft,iDc[pl]);
         iPred[pos]=v;iWork[pos]=iSrc[pos]-v;
     }
     barrier();
@@ -171,7 +176,7 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
             if(l!=0){last=max(last,uint(scanIndex(int(k),int(line),m))+1u);bits+=levelBits(l);}
         )
         if(last!=0u)atomicMax(iEob[pl],last);
-        atomicAdd(iBits,bits);
+        if(!FAST || INTRA_P)atomicAdd(iBits,bits);
     }
     barrier();
     ivec2 shift=DCT_SHIFT[tl-2u];
@@ -188,7 +193,7 @@ void intraBlock(uint opt,uvec2 cell,uvec2 b,uint lg,uvec4 tile,int dq){
             int d=v-iSrc[pos];
             iRec[pos]=v;dist+=uint(d*d);
         )
-        atomicAdd(iDist,dist);
+        if(!FAST || INTRA_P)atomicAdd(iDist,dist);
     }
     barrier();
     if(lane==0u){
@@ -241,7 +246,7 @@ void codeIntra(){
         uvec2 b=k==0u?uvec2(0u):uvec2((k-1u)&1u,(k-1u)>>1);
         if(cell.x+b.x>=CW || cell.y+b.y>=CH)continue;
         intraBlock(k==0u?1u:0u,cell,b*8u,k==0u?4u:3u,tile,dq);
-        if(k==0u){
+        if(k==0u && !trial && !FAST){
             for(uint t=lane;t<384u;t+=GX)iRec[384u+t]=iRec[t];
             barrier();
         }
@@ -254,7 +259,7 @@ void codeIntra(){
         uint pl=t<64u?0u:t<80u?1u:2u,w=planeWidth(pl),r=(t*4u)-planeOffset(pl),pos=t*4u;
         uvec2 o=cell*(pl==0u?8u:4u)+uvec2(r%w,r/w);
         uint word=0u;
-        for(uint k=0u;k<4u;k++)word|=uint(iRec[opt*384u+pos+k])<<(8u*k);
+        for(uint k=0u;k<4u;k++)word|=uint(iRec[(trial || FAST?0u:opt*384u)+pos+k])<<(8u*k);
         a[pixelWord(F_REC,pl,o.x,o.y)]=word;
         a[levelWord(pl,o.x,o.y)]=packLevels(iLev[opt*384u+pos],iLev[opt*384u+pos+1u]);
         a[levelWord(pl,o.x+2u,o.y)]=packLevels(iLev[opt*384u+pos+2u],iLev[opt*384u+pos+3u]);

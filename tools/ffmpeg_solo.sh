@@ -42,7 +42,7 @@ make -j12 ffmpeg.exe ffprobe.exe ffplay.exe > make.log 2>&1
 dest="$root/build/ffmpeg-solo"
 cp ffmpeg.exe ffprobe.exe ffplay.exe "$dest/"
 cp /mingw64/bin/{SDL2,libgcc_s_seh-1,libstdc++-6,libwinpthread-1}.dll "$dest/"
-cp "$root"/build/{solo_v2.spv,solo_v2_dp4a.spv,av1_tables_v2.bin,solo_av2.spv,solo_av2_dec.spv,av2_tables.bin} "$dest/"
+cp "$root"/build/{solo_v2.spv,solo_v2_dp4a.spv,solo_v2_ext.spv,av1_tables_v2_ext.bin,av1_tables_v2.bin,solo_av2.spv,solo_av2_dec.spv,av2_tables.bin} "$dest/"
 "$dest/ffmpeg.exe" -hide_banner -encoders | grep anygpu_solo
 "$dest/ffmpeg.exe" -hide_banner -decoders | grep libdav2d
 "$dest/ffmpeg.exe" -hide_banner -decoders | grep anygpu_solo_av2_dec

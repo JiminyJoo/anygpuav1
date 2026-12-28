@@ -47,11 +47,21 @@ struct SoloAV2Decoder {
     Sequence seq;
     std::unique_ptr<Encoder> vk;
     unsigned gpu, frame = 0, distance = 0, donor = 0, tools = 0, cols = 0, rows = 0, w = 0, h = 0;
+    unsigned done = 0;
+    bool keys[SLOTS]{};
     bool validate;
     char error[256]{};
     SoloAV2Decoder(unsigned index, bool checkLayers) : gpu(index), validate(checkLayers) {}
 
-    void decode(const uint8_t* data, size_t size, SoloAV2Image* out) {
+    ~SoloAV2Decoder() {
+        if (vk && vk->profiled)
+            for (unsigned i = 0; i <= STAGES; ++i)
+                if (vk->stageTotals[i] > 0)
+                    std::fprintf(stderr, "  %-10s %8.4f ms\n", i < STAGES ? STAGE_NAMES[i] : "upload",
+                                 vk->stageTotals[i] / vk->profiled);
+    }
+    int submit(const uint8_t* data, size_t size, bool download) {
+        if (frame - done == SLOTS) return 1;
         if (!data || !size || size > (256u << 20)) fail("invalid packet size");
         size_t at = 0;
         bool sequence = false, inter = false;
@@ -68,6 +78,7 @@ struct SoloAV2Decoder {
             --len;
             if (type == 8 && !len) continue;
             if (type == 4 && !sequence) {
+                if (done != frame) return 1;
                 seq.parse({data + at, size_t(len)});
                 sequence = true;
                 at += size_t(len);
@@ -121,10 +132,11 @@ struct SoloAV2Decoder {
             Options opt;
             opt.w = w = seq.w; opt.h = h = seq.h; opt.tools = tools = mask;
             opt.tileCols = 1u << (cols = lc); opt.tileRows = 1u << (rows = lr);
+            opt.profile = std::getenv("SOLO_AV2_DEC_PROFILE") != nullptr;
             opt.device = gpu; opt.validate = validate; opt.decode = true; opt.recon = "I420";
             if (const char* cache = std::getenv("SOLO_AV2_DEC_CACHE")) opt.cache = cache;
             vk = std::make_unique<Encoder>(opt);
-            vk->open(); frame = 0;
+            vk->open(); frame = done = 0;
         }
         if (size > vk->packetCapacity()) fail("oversized packet");
         uint32_t* offsets = vk->tileOffsets(frame);
@@ -142,14 +154,21 @@ struct SoloAV2Decoder {
         std::memcpy(vk->picture(frame), data, size);
         vk->packetBytes = size;
         vk->decodeParams = {frame, unsigned(inter), q, donor, 0, next, distance, filters};
-        vk->download = out != nullptr;
-        vk->submit(frame);
-        size_t bytes;
-        const uint8_t* y = vk->finish(frame++, bytes);
+        vk->download = download;
+        keys[frame % SLOTS] = !inter;
+        vk->submit(frame++);
         donor = next;
+        return 0;
+    }
+    int receive(SoloAV2Image* out) {
+        if (frame == done) return 1;
+        size_t bytes;
+        const bool key = keys[done % SLOTS];
+        const uint8_t* y = vk->finish(done++, bytes);
         unsigned stride = (w + 63) & ~63u, area = stride * ((h + 63) & ~63u);
         if (out) *out = {{y, y + area, y + area + area / 4}, {int(stride), int(stride / 2), int(stride / 2)},
-               int(w), int(h), !inter};
+               int(w), int(h), key};
+        return 0;
     }
 };
 
@@ -158,13 +177,26 @@ SoloAV2Decoder* solo_av2_dec_create(unsigned gpu, int validate) {
 }
 void solo_av2_dec_destroy(SoloAV2Decoder* d) { delete d; }
 const char* solo_av2_dec_error(const SoloAV2Decoder* d) { return d ? d->error : "null decoder"; }
-int solo_av2_dec_frame(SoloAV2Decoder* d, const uint8_t* data, size_t size, SoloAV2Image* out) {
+template<class F>
+static int guarded(SoloAV2Decoder* d, F call) {
     if (!d || d->error[0]) return -1;
     try {
-        d->decode(data, size, out);
-        return 0;
+        return call();
     } catch (const std::exception& e) {
         std::snprintf(d->error, sizeof d->error, "%s", e.what());
         return -1;
     }
+}
+int solo_av2_dec_frame(SoloAV2Decoder* d, const uint8_t* data, size_t size, SoloAV2Image* out) {
+    return guarded(d, [&] {
+        if (d->done != d->frame) fail("pending asynchronous frames");
+        d->submit(data, size, out != nullptr);
+        return d->receive(out);
+    });
+}
+int solo_av2_dec_submit(SoloAV2Decoder* d, const uint8_t* data, size_t size) {
+    return guarded(d, [&] { return d->submit(data, size, true); });
+}
+int solo_av2_dec_receive(SoloAV2Decoder* d, SoloAV2Image* out) {
+    return guarded(d, [&] { return d->receive(out); });
 }

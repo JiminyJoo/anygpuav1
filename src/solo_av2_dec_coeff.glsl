@@ -1,12 +1,7 @@
 // Coded magnitude and sign passes use the same reverse diagonal walk.
 // The workgroup-local scratch is addressed by scan index, so neighbours
 // beyond EOB need no initialization, even on a new block.
-shared uint mag[STAGE==S_RANGE?1024u:1u];
-uint neighbourMag(int x,int y,int n,int end){
-    if(x>=n || y>=n)return 0u;
-    int i=scanIndex(x,y,n);
-    return i>end?0u:mag[i];
-}
+shared uint mag[STAGE==S_RANGE?1024u:1u],nonzero[STAGE==S_RANGE?1024u:1u];
 uint readRemainder(inout uint avg){
     uint m=log2u(clamp(avg,2u,64u)),cap=min(m+4u,6u),q=0u;
     while(q<cap && bypass(1u)==0u)q++;
@@ -48,7 +43,10 @@ void readPlane(uvec2 c,uint b,uvec4 tile,uint pl,inout uint word){
     while((d<n?(d+1)*(d+2)/2:n*n-(2*n-2-d)*(2*n-1-d)/2)<=eob)d++;
     int start=d<n?d*(d+1)/2:n*n-(2*n-1-d)*(2*n-d)/2;
     int x=eob-start+max(0,d-n+1),y=d-x;
-    ivec2 last=ivec2(x,y);
+    uint nz=0u;
+    // Adjacent diagonals have consecutive scan positions. Maintain the
+    // displacement to (x,y+1) and (x,y+2), updating only at a wrap.
+    int next=scanIndex(x,y+1,n)-eob,far=scanIndex(x,y+2,n)-eob;
     for(int i=eob;i>=0;i--){
         uint lim=i<low?5u:3u,hrctx=0u,ctx=0u,base=0u;
         if(i==eob){
@@ -57,9 +55,16 @@ void readPlane(uvec2 c,uint b,uvec4 tile,uint pl,inout uint word){
             else base=pl==0u?C_EOB_BASE_Y_TOK_HF+4u*(tx*3u+e-1u):C_EOB_BASE_UV_TOK_HF+4u*(e-1u);
             hrctx=i<low && eob>0?7u:0u;
         }else{
-            uint r=neighbourMag(x+1,y,n,eob),u=neighbourMag(x,y+1,n,eob),q=neighbourMag(x+1,y+1,n,eob);
+            int j=i+next,k=i+far;
+            uint r=x+1<n && j+1<=eob?mag[j+1]:0u;
+            uint u=y+1<n && j<=eob?mag[j]:0u;
+            uint q=x+1<n && y+1<n && k+1<=eob?mag[k+1]:0u;
             uint sum=min(r,lim)+min(u,lim)+min(q,lim);
-            if(pl==0u)sum+=min(neighbourMag(x+2,y,n,eob),lim)+min(neighbourMag(x,y+2,n,eob),lim);
+            if(pl==0u){
+                uint rr=x+2<n && k+2<=eob?mag[k+2]:0u;
+                uint uu=y+2<n && k<=eob?mag[k]:0u;
+                sum+=min(rr,lim)+min(uu,lim);
+            }
             sum=(sum+1u)>>1;
             hrctx=(min(r,5u)+min(u,5u)+min(q,5u)+1u)>>1;
             if(pl==0u){
@@ -73,36 +78,39 @@ void readPlane(uvec2 c,uint b,uvec4 tile,uint pl,inout uint word){
                 base=i<low?C_BASE_UV_TOK_LF+8u*ctx:C_BASE_UV_TOK_HF+4u*ctx;
             }
         }
-        uint first=uint(i==eob),v=first+symbol(base,lim-first);
+        uint v=i==eob?1u+(lim==3u?symbol3(base):symbol(base,4u)):i<low?magnitude6(base):magnitude4(base);
         if(v==lim && (pl==0u || i>=low))
-            v+=symbol(pl==0u?(i<low?C_BR_Y_TOK_LF:C_BR_Y_TOK_HF)+4u*hrctx:C_BR_UV_TOK_HF+4u*hrctx,3u);
+            v+=magnitude4(pl==0u?(i<low?C_BR_Y_TOK_LF:C_BR_Y_TOK_HF)+4u*hrctx:C_BR_UV_TOK_HF+4u*hrctx);
         mag[i]=v;
+        if(v!=0u)nonzero[nz++]=v|(uint(x)<<4)|(uint(y)<<9)|(uint(i)<<14);
         x--;y++;
-        if(x<0 || y>=n){d--;x=min(d,n-1);y=d-x;}
+        if(x<0 || y>=n){
+            d--;x=min(d,n-1);y=d-x;
+            int step_=d<n-1?d+1:2*n-2-d;
+            far=next+step_;next=step_;
+        }
     }
     uint avg=0u;
-    x=last.x;y=last.y;d=x+y;
     uvec2 o=c*(pl==0u?8u:4u);
-    for(int i=eob;i>=0;i--){
-        uint v=mag[i];
-        if(v!=0u){
-            uint neg,cap=i<low?(pl==0u?8u:5u):6u;
-            if(i==0 && pl==0u){
-                int balance=0;
-                for(uint k=0u;k<cells;k++){
-                    if(hasTop){uint w=a[EOB+cellIndex(uvec2(c.x+k,c.y-1u))]>>30;balance+=w==1u?1:w==2u?-1:0;}
-                    if(hasLeft){uint w=a[EOB+cellIndex(uvec2(c.x-1u,c.y+k))]>>30;balance+=w==1u?1:w==2u?-1:0;}
-                }
-                neg=flag(C_DC_SIGN+2u*(balance==0?0u:balance<0?1u:2u));
-                word|=(1u+neg)<<30;
-            }else neg=bypass(1u);
-            if(v==cap)v+=readRemainder(avg);
-            if(v>32767u)error_|=16u;
-            uint addr=levelWord(pl,o.x+uint(x),o.y+uint(y));
-            a[addr]|=((neg!=0u?0u-v:v)&65535u)<<(16*(x&1));
-        }
-        x--;y++;
-        if(x<0 || y>=n){d--;x=min(d,n-1);y=d-x;}
+    // Signs and remainders only visit nonzero positions in scan order.
+    for(uint k0=0u;k0<nz;k0++){
+        uint item=nonzero[k0],v=item&15u;
+        x=int(item>>4)&31;y=int(item>>9)&31;
+        int i=int(item>>14);
+        uint neg,cap=i<low?(pl==0u?8u:5u):6u;
+        if(i==0 && pl==0u){
+            int balance=0;
+            for(uint k=0u;k<cells;k++){
+                if(hasTop){uint w=eobAt(uvec2(c.x+k,c.y-1u))>>30;balance+=w==1u?1:w==2u?-1:0;}
+                if(hasLeft){uint w=eobAt(uvec2(c.x-1u,c.y+k))>>30;balance+=w==1u?1:w==2u?-1:0;}
+            }
+            neg=flag(C_DC_SIGN+2u*(balance==0?0u:balance<0?1u:2u));
+            word|=(1u+neg)<<30;
+        }else neg=bypass(1u);
+        if(v==cap)v+=readRemainder(avg);
+        if(v>32767u)error_|=16u;
+        uint addr=levelWord(pl,o.x+uint(x),o.y+uint(y));
+        atomicOr(a[addr],((neg!=0u?0u-v:v)&65535u)<<(16*(x&1)));
     }
 }
 void decodeTile(){
@@ -118,9 +126,12 @@ void decodeTile(){
         }
         dcdf[i]=v;
     }
+    cursor=src[8192u+ti*2u];limit=src[8193u+ti*2u];
+    prefixBase=cursor>>2;
+    uint words=min(PREFIX_WORDS,((limit+3u)>>2)-prefixBase);
+    for(uint i=lane;i<words;i+=GX)prefix[i]=src[IN_PICTURE+prefixBase+i];
     barrier();
     if(lane==0u){
-        cursor=src[8192u+ti*2u];limit=src[8193u+ti*2u];
         window=0u;available=0u;range_=32768u;code=take(15u);error_=0u;
         uvec4 t=tileBounds(ti%TILE_COLS,ti/TILE_COLS);
         for(uint y=t.y;y<t.w && error_==0u;y+=8u)
@@ -130,11 +141,13 @@ void decodeTile(){
             if(c.x>=CW || c.y>=CH){j++;continue;}
             uint s=readSize(c,t),n=1u<<s,mv;
             if(error_!=0u)break;
-            uint b=readMode(c,s,t,mv),word=0u;
+            uint pred,b=readMode(c,s,t,mv,pred),word=0u;
             if(error_!=0u)break;
             if((b&BLK_SKIP)==0u)for(uint pl=0u;pl<3u;pl++)readPlane(c,b,t,pl,word);
             for(uint k=0u;k<n*n;k++){
-                uint id=cellIndex(c+uvec2(k%n,k/n));
+                uvec2 pos=c+uvec2(k%n,k/n);
+                rememberBlock(pos,b,mv,word,pred);
+                uint id=cellIndex(pos);
                 a[BLK+id]=b;a[MV+id]=mv;a[EOB+id]=word;
             }
             j+=n*n;

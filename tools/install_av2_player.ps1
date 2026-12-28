@@ -5,7 +5,7 @@ $ff = 'build\ffmpeg-solo'
 $player = 'build\av2-player'
 $dlls = 'libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll','SDL2.dll'
 $assets = 'solo_av2.spv','av2_tables.bin'
-$files = $dlls + $assets + @('solo_av2_dec.spv','ffmpeg.exe','ffprobe.exe','ffplay.exe','solo_v2.spv','solo_v2_dp4a.spv','av1_tables_v2.bin')
+$files = $dlls + $assets + @('solo_av2_dec.spv','ffmpeg.exe','ffprobe.exe','ffplay.exe','solo_v2.spv','solo_v2_dp4a.spv','solo_v2_ext.spv','av1_tables_v2_ext.bin','av1_tables_v2.bin')
 New-Item -ItemType Directory -Force -Path $player | Out-Null
 foreach ($file in $files) { Copy-Item -LiteralPath "$ff\$file" -Destination $player -Force }
 Copy-Item -LiteralPath 'tools\play_av2.cmd' -Destination $player -Force

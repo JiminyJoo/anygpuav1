@@ -17,7 +17,7 @@ if (-not $env:VULKAN_SDK) {
 
 & .\tools\build_solo_av2_core.ps1
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-foreach ($asset in 'solo_v2.spv','solo_v2_dp4a.spv','av1_tables_v2.bin') {
+foreach ($asset in 'solo_v2.spv','solo_v2_dp4a.spv','solo_v2_ext.spv','av1_tables_v2_ext.bin','av1_tables_v2.bin') {
     if (!(Test-Path -LiteralPath "build/$asset")) {
         python tools/solo_v2_tables.py
         if ($LASTEXITCODE) { exit $LASTEXITCODE }

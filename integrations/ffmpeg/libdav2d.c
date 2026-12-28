@@ -14,7 +14,7 @@ typedef struct Dav2Context {
     SoloAV2Decoder *gpu;
     AVPacket **history;
     size_t history_bytes;
-    int count, replay, discard, strict_gpu, force_after, frames;
+    int count, replay, discard, strict_gpu, force_after, frames, pending;
 } Dav2Context;
 
 static int open_cpu(AVCodecContext *avctx)
@@ -70,39 +70,52 @@ static int gpu_receive(AVCodecContext *avctx, AVFrame *frame)
     Dav2Context *s = avctx->priv_data;
     SoloAV2Image im;
     AVPacket *pkt = s->packet;
-    int ret = ff_decode_get_packet(avctx, pkt);
-    if (ret < 0)
-        return ret;
-    // Keep compressed packets only. On an unsupported inter frame dav2d
-    // reconstructs its reference slots by replaying from the last closed key.
-    if (s->frames == s->force_after || s->count >= 4096 ||
-        s->history_bytes + pkt->size > 128 * 1024 * 1024 ||
-        solo_av2_dec_frame(s->gpu, pkt->data, pkt->size, &im) < 0) {
-        av_log(avctx, s->strict_gpu ? AV_LOG_ERROR : AV_LOG_WARNING,
-               "AV2 GPU rejected frame %d (%s), %s\n", s->frames,
-               s->frames == s->force_after ? "forced" : solo_av2_dec_error(s->gpu), s->strict_gpu ? "GPU required" : "falling back to libdav2d");
-        if (s->strict_gpu)
-            return AVERROR_INVALIDDATA;
-        solo_av2_dec_destroy(s->gpu);
-        s->gpu = NULL;
-        s->discard = s->count;
-        if ((ret = open_cpu(avctx)) < 0)
+    AVPacket *output;
+    int ret;
+    // Hold one submitted frame across EAGAIN. This lets the caller supply
+    // another packet before we wait, and leaves its timestamps in the FIFO.
+    while (s->pending < 2) {
+        ret = pkt->size ? 0 : ff_decode_get_packet(avctx, pkt);
+        if (ret == AVERROR_EOF && s->pending)
+            break;
+        if (ret < 0)
             return ret;
-        return 1; // CPU loop consumes the retained current packet after replay.
-    }
-    if (im.key)
-        clear_history(s);
-    {
-        AVPacket **history = av_realloc_array(s->history, s->count + 1, sizeof(*s->history));
-        if (!history)
+        if (s->frames == s->force_after || s->count >= 4096 ||
+            s->history_bytes + pkt->size > 128 * 1024 * 1024)
+            goto fallback;
+        ret = solo_av2_dec_submit(s->gpu, pkt->data, pkt->size);
+        if (ret < 0)
+            goto fallback;
+        if (ret > 0)
+            break; // drain before a closed key, retaining pkt for next time
+        {
+            AVPacket **history = av_realloc_array(s->history, s->count + 1, sizeof(*s->history));
+            if (!history)
+                return AVERROR(ENOMEM);
+            s->history = history;
+        }
+        s->history[s->count] = av_packet_alloc();
+        if (!s->history[s->count])
             return AVERROR(ENOMEM);
-        s->history = history;
+        s->history_bytes += pkt->size;
+        av_packet_move_ref(s->history[s->count++], pkt);
+        s->pending++;
+        s->frames++;
     }
-    s->history[s->count] = av_packet_clone(pkt);
-    if (!s->history[s->count])
-        return AVERROR(ENOMEM);
-    s->count++;
-    s->history_bytes += pkt->size;
+    if (solo_av2_dec_receive(s->gpu, &im))
+        goto fallback;
+    output = s->history[s->count - s->pending];
+    if (im.key) {
+        // Drop history only after validating the new key on the GPU.
+        int old = s->count - s->pending;
+        for (int i = 0; i < old; ++i) {
+            s->history_bytes -= s->history[i]->size;
+            av_packet_free(&s->history[i]);
+        }
+        memmove(s->history, s->history + old, s->pending * sizeof(*s->history));
+        s->count = s->pending;
+    }
+    s->pending--;
     avctx->pix_fmt = AV_PIX_FMT_YUV420P;
     if ((ret = ff_set_dimensions(avctx, im.width, im.height)) < 0 ||
         (ret = ff_get_buffer(avctx, frame, 0)) < 0)
@@ -110,15 +123,27 @@ static int gpu_receive(AVCodecContext *avctx, AVFrame *frame)
     for (int i = 0; i < 3; i++)
         av_image_copy_plane(frame->data[i], frame->linesize[i], im.data[i], im.stride[i],
                             im.width >> !!i, im.height >> !!i);
-    frame->pts = pkt->pts;
-    frame->duration = pkt->duration;
+    frame->pts = output->pts;
+    frame->duration = output->duration;
     frame->pict_type = im.key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_P;
     if (im.key)
         frame->flags |= AV_FRAME_FLAG_KEY;
     set_color(frame);
-    av_packet_unref(pkt);
-    s->frames++;
     return 0;
+fallback:
+    av_log(avctx, s->strict_gpu ? AV_LOG_ERROR : AV_LOG_WARNING,
+           "AV2 GPU rejected frame %d (%s), %s\n", s->frames,
+           s->frames == s->force_after ? "forced" : solo_av2_dec_error(s->gpu),
+           s->strict_gpu ? "GPU required" : "falling back to libdav2d");
+    if (s->strict_gpu)
+        return AVERROR_INVALIDDATA;
+    solo_av2_dec_destroy(s->gpu);
+    s->gpu = NULL;
+    s->discard = s->count - s->pending;
+    s->pending = 0;
+    if ((ret = open_cpu(avctx)) < 0)
+        return ret;
+    return 1;
 }
 
 static void dav2_flush(AVCodecContext *avctx)
@@ -129,10 +154,10 @@ static void dav2_flush(AVCodecContext *avctx)
     clear_history(s);
     if (s->decoder)
         dav2d_flush(s->decoder);
-    if (s->gpu && s->frames) {
+    if (s->gpu) {
         solo_av2_dec_destroy(s->gpu);
         s->gpu = NULL;
-        s->frames = 0;
+        s->frames = s->pending = 0;
         av_packet_free(&s->packet);
         if (dav2_init(avctx) < 0)
             av_log(avctx, AV_LOG_ERROR, "AV2 decoder reset failed\n");

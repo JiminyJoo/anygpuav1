@@ -46,10 +46,10 @@ def butterflies(g):
                 print('}', file=g)
 
 
-def axes(g):
+def axes(g, ext=False):
     # Literal strides avoid dynamically indexed private register arrays.
     for axis in ('forwardColumn','forwardRow','inverseRow','inverseColumn'):
-        print(f'void {axis}(uint off,uint line,uint n,uint kind){{', file=g)
+        print(f'void {axis}(uint off,uint line,uint n,uint kind{",uint pitch,bool rect" if ext else ""}){{', file=g)
         for side in (32, 16, 8, 4):
             col = axis.endswith('Column')
             fwd = axis.startswith('forward')
@@ -59,6 +59,8 @@ def axes(g):
             print(f'    if(n=={side} && (n!=32 || wideTx())){{', file=g)
             print(f'        int v[{side}];', file=g)
             addr = [f'off+line+{k*side}' if col else f'off+line*{side}+{k}' for k in range(side)]
+            if ext:
+                addr = [f'off+line+{k}*pitch' if col else f'off+line*pitch+{k}' for k in range(side)]
             for k, pos in enumerate(addr):
                 print(f'        v[{k}]=tx[{pos}];', file=g)
             if side<32:
@@ -74,6 +76,13 @@ def axes(g):
                     val = f'clamp(predicted({pos})+(({val}+8)>>4),0,255)'
                 elif col == fwd and shift:
                     val = f'({val}+{1 << (shift-1)})>>{shift}'
+                if ext:
+                    if axis == 'inverseColumn':
+                        val = val.replace('0,255','0,MAX_PX')
+                    elif axis == 'inverseRow' and side == 16:
+                        val = f'rect?(v[{k}]+1)>>1:({val})'
+                    elif axis == 'forwardRow':
+                        val = f'rect?(v[{k}]*5793+2048)>>12:({val})'
                 print(f'        tx[{pos}]={val};', file=g)
             print('    }', file=g)
         print('}', file=g)
@@ -106,19 +115,29 @@ def jev_shader(target,version=1):
             print('return result;}',file=g)
         print('return 0;}',file=g)
 
-def build(tables, target):
+def build(tables, target, ext=False):
+    suffix = '_ext' if ext else ''
     jev_shader(target)
     jev_shader(target,2)
-    with (target / 'solo_axes.glsl').open('w') as g:
-        axes(g)
+    with (target / f'solo_axes{suffix}.glsl').open('w') as g:
+        axes(g, ext)
     out = []
-    with (target / 'av1_tables_v2.glsl').open('w') as g:
-        butterflies(g)
+    with (target / f'av1_tables_v2{suffix}.glsl').open('w') as g:
+        if ext:
+            import io
+            code = io.StringIO()
+            butterflies(code)
+            g.write(code.getvalue().replace('-32768,32767', '-TX_LIMIT,TX_LIMIT-1'))
+        else:
+            butterflies(g)
         def mark(name, value):
             print(f'const uint {name}={value}u;', file=g)
-        for name in ('Dc_Qlookup', 'Ac_Qlookup', 'Scan_4x4', 'Scan_8x8', 'Scan_16x16', 'Scan_32x32'):
+        for name in ('Dc_Qlookup', 'Ac_Qlookup', 'Scan_4x4', 'Scan_8x8', 'Scan_16x16', 'Scan_32x32') + (('Scan_4x8','Scan_8x16','Scan_16x32') if ext else ()):
             mark(name, len(out))
             data = tables[name]
+            if name.endswith("_Qlookup"):
+                # The frozen source already holds 8/10/12-bit banks in order.
+                assert len(data) == 768 and data[256] == 4
             out.extend(data)
             if name.startswith('Scan'):
                 mark('Inv_'+name,len(out))
@@ -212,13 +231,18 @@ def build(tables, target):
             add('Txb_Skip', 2, 52, 195)
             for sz, n in [(16, 5), (64, 7), (256, 9)]:
                 add(f'Eob_Pt_{sz}', n, 4, 4*(n+1))
-            add('Eob_Pt_1024', 11, 2, 24, [0])
+            add('Eob_Pt_1024', 11, 2, 24, [0,1] if ext else [0])
+            if ext:
+                for sz, n in [(32,6), (128,8), (512,10)]:
+                    count = 2 if sz == 512 else 4
+                    add(f'Eob_Pt_{sz}', n, count, count*(n+1), [count//2])
+
             add('Dc_Sign', 2, 6, 18)
-            add('Coeff_Base_Eob', 3, 32, 160, range(4,28))
-            add('Coeff_Br', 4, 168, 1050, range(21,147))
-            contexts = [*range(11), *range(21,26)]
-            add('Coeff_Base', 4, 336, 2100, [42*i+c for i in range(1,7) for c in contexts])
-            add('Eob_Extra', 2, 72, 270, range(9,63))
+            add('Coeff_Base_Eob', 3, 32, 160, range(4,32 if ext else 28))
+            add('Coeff_Br', 4, 168, 1050, range(21,168 if ext else 147))
+            contexts = range(26) if ext else [*range(11), *range(21,26)]
+            add('Coeff_Base', 4, 336, 2100, [42*i+c for i in range(1,8 if ext else 7) for c in contexts])
+            add('Eob_Extra', 2, 72, 270, range(9,72 if ext else 63))
             # SVT cabac_context_model.c, forward single references, reduced tx set.
             for name, vals in [
                     ('CompMode',[26828,24035,12031,10640,2901]),
@@ -268,12 +292,18 @@ def build(tables, target):
         out.extend(masks)
         out.append(active)  # host LDS specialization
     assert len(out) < 32768
-    (target / 'av1_tables_v2.bin').write_bytes(struct.pack(f'<{len(out)}I', *out))
+    (target / f'av1_tables_v2{suffix}.bin').write_bytes(struct.pack(f'<{len(out)}I', *out))
+    if ext:
+        check_call(['glslc','--target-env=vulkan1.1','-Ibuild','-O','-DSOLO_EXT_FMT','src/solo_v2.comp','-o','build/solo_v2_ext.spv'])
+        check_call(['spirv-val','--target-env','vulkan1.1','build/solo_v2_ext.spv'])
+        return
     check_call(['glslc','--target-env=vulkan1.1','-Ibuild','-O','src/solo_v2.comp','-o','build/solo_v2.spv'])
     check_call(['spirv-val','--target-env','vulkan1.1','build/solo_v2.spv'])
     # Same shader with packed integer dot products for Vulkan 1.3 devices.
     check_call(['glslc','--target-env=vulkan1.3','-Ibuild','-O','-DSOLO_DP4A','src/solo_v2.comp','-o','build/solo_v2_dp4a.spv'])
     check_call(['spirv-val','--target-env','vulkan1.3','build/solo_v2_dp4a.spv'])
+
+    build(tables, target, True)
 
 if __name__ == '__main__':
     from solo_table_inputs import load_tables

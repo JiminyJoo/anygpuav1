@@ -1,6 +1,7 @@
 // Shared C-ABI Vulkan Compute Solo AV1 Encoder core library.
 // Reuses the verified Phase 8A-10 Vulkan compute pipeline without external codec dependencies.
 #include "solo_api.h"
+#include "solo_format.h"
 #include <vulkan/vulkan.h>
 #include "solo_accel.h"
 
@@ -255,6 +256,7 @@ struct SoloEncoder {
     U flags = U(SOLO_FLAGS_QUALITY & UINT32_MAX);
     U flagsHigh = U(SOLO_FLAGS_QUALITY >> 32); // bits 32 to 63, Phase 11 onwards
     SoloAccel accel;
+    SoloFormat fmt;
     bool useDot = false;
     const char *accelText = "dp4a=0 coopmat=0";
     U txRatio = 6;
@@ -310,13 +312,13 @@ struct SoloEncoder {
     }
 
     U *inputWords() const { return inHost ? inHost : host; }
-    uint8_t *inputBytes() const { return reinterpret_cast<uint8_t *>(inputWords() + SRC); }
+    uint8_t *inputBytes() const { return reinterpret_cast<uint8_t *>(inputWords() + fmt.source()); }
 
     void openCache(const VkPhysicalDeviceProperties &props, const std::vector<U> &shader) {
         char name[160];
         std::snprintf(name, sizeof(name), "solo-%04x-%04x-%016llx-%llu.cache",
                       props.vendorID, props.deviceID,
-                      static_cast<unsigned long long>(fingerprint(shader.data(), shader.size() * 4)),
+                      static_cast<unsigned long long>(fingerprint(shader.data(), shader.size() * 4) ^ (fmt.extended() ? fmt.spec() : 0u)),
                       static_cast<unsigned long long>(uint64_t(flagsHigh) << 32 | flags));
 
         // Try assetDir first; fall back to OS temp directory when installed under Program Files.
@@ -394,6 +396,7 @@ struct SoloEncoder {
     }
 
     void init(const SoloConfig &cfg) {
+        fmt.set(cfg.bit_depth, cfg.chroma_format);
         width = cfg.width;
         height = cfg.height;
         fpsNum = cfg.fps_num ? cfg.fps_num : 60u;
@@ -404,13 +407,15 @@ struct SoloEncoder {
         const uint64_t mask = (cfg.flags == SOLO_FLAGS_DEFAULT || cfg.flags == UINT32_MAX) ? SOLO_FLAGS_QUALITY : cfg.flags;
         flags = U(mask);
         flagsHigh = U(mask >> 32);
+        need(!fmt.extended() || ((flags & 3584u) == 3584u && !(flags & 8388608u)),
+             "extended formats require a filtered single-reference v2 preset");
         userKbps = cfg.kbps;
         effKbps = solo_effective_kbps(userKbps, fpsNum, fpsDen);
 
         need(width >= 64 && width <= 1920 && (width % 64) == 0,
              "width must be 64..1920 and a multiple of 64");
-        need(height >= 8 && height <= 1088 && (height % 8) == 0,
-             "height must be 8..1088 and a multiple of 8");
+        need(height >= 8 && height <= 1088 && (height % (fmt.extended() ? 2 : 8)) == 0,
+             "height must be 8..1088, even for extended formats or a multiple of 8 for I420");
         need(qindex >= 1 && qindex <= 255, "qindex must be 1..255");
         need(gop >= 1, "gop must be >= 1");
         need(zone >= 32 && zone <= 128, "deadzone must be 32..128");
@@ -533,7 +538,7 @@ struct SoloEncoder {
         assetDir = resolveAssetDir(cfg.asset_dir, v2);
         accel.probe(instance, gpu, props.apiVersion);
         std::error_code ec;
-        useDot = v2 && accel.useDot(SoloAccel::choice("SOLO_DP4A")) &&
+        useDot = !fmt.extended() && v2 && accel.useDot(SoloAccel::choice("SOLO_DP4A")) &&
                  fs::is_regular_file(assetDir / "solo_v2_dp4a.spv", ec);
         if (useDot)
             accelText = "dp4a=1 coopmat=0";
@@ -548,7 +553,7 @@ struct SoloEncoder {
         checkVk(vkCreateDevice(gpu, &di, nullptr, &dev));
         vkGetDeviceQueue(dev, family, 0, &queue);
 
-        const U scratchMiB = (flags & 65536u) ? 131u : (flags & 1024u) ? 128u : 96u;
+        const U scratchMiB = fmt.extended() ? 328u : (flags & 65536u) ? 131u : (flags & 1024u) ? 128u : 96u;
         need(props.limits.maxStorageBufferRange >= (scratchMiB << 20),
              "insufficient GPU storage buffer range");
 
@@ -559,7 +564,7 @@ struct SoloEncoder {
         for (U i = 0; i < 3; i++) {
             VkBufferCreateInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bi.size = VkDeviceSize(i == 0 ? 11u : i == 1 ? scratchMiB : 4u) << 20;
+            bi.size = VkDeviceSize(i == 0 ? fmt.transportMiB() : i == 1 ? scratchMiB : fmt.inputMiB()) << 20;
             bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                        (i == 0 ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT
                         : i == 1 ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT
@@ -622,7 +627,7 @@ struct SoloEncoder {
         if (inMode != SOLO_INPUT_CACHED) {
             VkBufferCreateInfo bi{};
             bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-            bi.size = 4u << 20;
+            bi.size = fmt.inputMiB() << 20;
             bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
             checkVk(vkCreateBuffer(dev, &bi, nullptr, &bufIn));
             VkMemoryRequirements req{};
@@ -663,14 +668,14 @@ struct SoloEncoder {
             checkVk(vkMapMemory(dev, memIn, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void **>(&inHost)));
             inBound = (inMode == SOLO_INPUT_REBAR);
             if (inBound)
-                infos[2] = {bufIn, 0, 4u << 20};
+                infos[2] = {bufIn, 0, fmt.inputMiB() << 20};
         }
         inputMode = directInput ? "direct"
                     : inMode == SOLO_INPUT_CACHED ? "cached"
                     : inMode == SOLO_INPUT_WC ? "wc"
                     : "rebar";
 
-        auto tbl = readWords(assetDir / (v2 ? "av1_tables_v2.bin" : "av1_tables.bin"));
+        auto tbl = readWords(assetDir / (fmt.extended() ? "av1_tables_v2_ext.bin" : v2 ? "av1_tables_v2.bin" : "av1_tables.bin"));
         need(tbl.size() < SRC, "AV1 table overflow");
         std::copy(tbl.begin(), tbl.end(), host);
         if (inHost)
@@ -695,7 +700,7 @@ struct SoloEncoder {
         dai.pSetLayouts = &dl;
         checkVk(vkAllocateDescriptorSets(dev, &dai, &ds));
         if (directInput)
-            infos[2] = {buf[0], 0, 4u << 20};
+            infos[2] = {buf[0], 0, fmt.inputMiB() << 20};
         VkWriteDescriptorSet wr{};
         wr.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr.dstSet = ds;
@@ -713,7 +718,7 @@ struct SoloEncoder {
         lo.pPushConstantRanges = &range;
         checkVk(vkCreatePipelineLayout(dev, &lo, nullptr, &pl));
 
-        auto shader = readWords(assetDir / (useDot ? "solo_v2_dp4a.spv" : v2 ? "solo_v2.spv" : "solo.spv"));
+        auto shader = readWords(assetDir / (fmt.extended() ? "solo_v2_ext.spv" : useDot ? "solo_v2_dp4a.spv" : v2 ? "solo_v2.spv" : "solo.spv"));
         openCache(props, shader);
         VkShaderModuleCreateInfo mi{};
         mi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -732,7 +737,7 @@ struct SoloEncoder {
             {0, 0, sizeof(U)},       {1, sizeof(U), sizeof(U)},     {2, 2 * sizeof(U), sizeof(U)},
             {3, 3 * sizeof(U), sizeof(U)}, {4, 4 * sizeof(U), sizeof(U)}, {5, 5 * sizeof(U), sizeof(U)},
             {6, 6 * sizeof(U), sizeof(U)}, {7, 7 * sizeof(U), sizeof(U)}, {8, 8 * sizeof(U), sizeof(U)},
-            {9, 9 * sizeof(U), sizeof(U)}, {10, 10 * sizeof(U), sizeof(U)}
+            {9, 9 * sizeof(U), sizeof(U)}, {10, 10 * sizeof(U), sizeof(U)}, {11, 11 * sizeof(U), sizeof(U)}
         };
         U bankWords = v2 ? tbl.back() : 0u;
         need(!v2 || (bankWords > 0 && bankWords <= 2048u), "invalid CDF table size");
@@ -740,9 +745,10 @@ struct SoloEncoder {
                           : U(lanes == 1u);
         U values[] = {
             0u, flags & 512u, cacheLanes, 64u, flags & 65536u, flags & 8388608u,
-            (flags & (1u << 27)) ? 2u : U(bool(flags & 16777216u)), (flags >> 25) & 7u, rangeCoop, flags, flagsHigh
+            (flags & (1u << 27)) ? 2u : U(bool(flags & 16777216u)), (flags >> 25) & 7u, rangeCoop, flags, flagsHigh, fmt.spec()
         };
-        VkSpecializationInfo spec{v2 ? 11u : 3u, fields, v2 ? sizeof(values) : 3u * sizeof(U), values};
+        VkSpecializationInfo spec{fmt.extended() ? 12u : v2 ? 11u : 3u, fields,
+                                  fmt.extended() ? sizeof(values) : (v2 ? 11u : 3u) * sizeof(U), values};
         cp.stage.pSpecializationInfo = &spec;
         for (U i = 0; i < (v2 ? 23u : 10u); i++) {
             if (i >= 10 && i <= 12 && !(flags & 2048u))
@@ -794,7 +800,7 @@ struct SoloEncoder {
 
         // Run warmup (at least 1 zero keyframe) so sequence header OBU is immediately available
         // for OBS/FFmpeg extradata. Real frame 0 resets all rate control and reference buffers.
-        const size_t frameBytes = size_t(width) * height * 3 / 2;
+        const size_t frameBytes = fmt.bytes(width, height);
         std::memset(inputBytes(), 0, frameBytes);
         U probeCount = cfg.warmup ? cfg.warmup : 1u;
         for (U i = 0; i < probeCount; i++) {
@@ -811,7 +817,8 @@ struct SoloEncoder {
     U encodeCurrent(U frame) {
         const bool v2 = (flags & 1024u) != 0;
         const U w = width;
-        const U h = height;
+        const U h = (height + 7u) & ~7u;
+        fmt.pad(inputBytes(), w, height);
         const U cols = w / 64u;
         const U rows = (h + 63u) / 64u;
         const U blocks = cols * rows;
@@ -832,7 +839,7 @@ struct SoloEncoder {
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         checkVk(vkBeginCommandBuffer(cmd, &bi));
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, nullptr);
-        VkBufferCopy upload{4 * SRC, 4 * SRC, VkDeviceSize(w) * h * 3 / 2};
+        VkBufferCopy upload{4 * fmt.source(), 4 * fmt.source(), fmt.bytes(w, h)};
         if (!directInput && !inBound)
             vkCmdCopyBuffer(cmd, inHost ? bufIn : buf[0], buf[2], 1, &upload);
 
@@ -852,7 +859,7 @@ struct SoloEncoder {
                 0, 1, &b, 0, nullptr, 0, nullptr);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
             U args[] = {
-                w, h, frame, count, i, qindex, 64u, 0u, gop,
+                w, h, frame, count, i, qindex, 64u | ((h - height) << 8), 0u, gop,
                 v2 ? (lanes | (tc << 8) | (tr << 16)) : lanes,
                 v2 ? (zone | ((cols / tc) << 8) | ((rows / tr) << 16)) : zone,
                 flags, effKbps
@@ -952,7 +959,7 @@ struct SoloEncoder {
                         constexpr U meta = 34816u * 64u + 256u + 2u * plane + 2u * 1920u * 1088u / 4u +
                                            2u * 1920u * 1088u / 16u + 2048u;
                         constexpr U commands = meta + cells * (6u + 96u + 752u) + 8u * 8704u + cells + 4096u + 48u * 768u;
-                        vkCmdDispatchIndirect(cmd, buf[1], 4 * (commands + 3u * (pass - 1u)));
+                        vkCmdDispatchIndirect(cmd, buf[1], 4 * (commands + fmt.commandOffset() + 3u * (pass - 1u)));
                     } else {
                         vkCmdDispatch(cmd, groups[i], 1, 1);
                     }
@@ -1070,6 +1077,7 @@ void solo_config_default(SoloConfig *cfg) {
     cfg->range_coop = SOLO_RANGE_COOP_AUTO;
     cfg->lanes = 0;
     cfg->asset_dir = nullptr;
+    cfg->bit_depth = cfg->chroma_format = 0;
 }
 
 uint64_t solo_preset_flags(const char *name) {
@@ -1204,7 +1212,7 @@ int solo_set_bitrate(SoloEncoder *enc, uint32_t kbps) {
     return 0;
 }
 
-int solo_encode_i420(SoloEncoder *enc,
+int solo_encode_planar(SoloEncoder *enc,
                      const uint8_t *y, int y_stride,
                      const uint8_t *u, int u_stride,
                      const uint8_t *v, int v_stride,
@@ -1215,12 +1223,12 @@ int solo_encode_i420(SoloEncoder *enc,
         writeErr(err_buf, err_cap, "null argument");
         return -1;
     }
-    const U w = enc->width;
+    const U w = enc->width * (enc->fmt.depth == 10 ? 2u : 1u);
     const U h = enc->height;
-    const U cw = w / 2u;
-    const U ch = h / 2u;
+    const U cw = enc->fmt.chroma == 444 ? w : w / 2u;
+    const U ch = enc->fmt.chroma == 420 ? h / 2u : h;
     if (y_stride < int(w) || u_stride < int(cw) || v_stride < int(cw)) {
-        writeErr(err_buf, err_cap, "invalid I420 plane stride");
+        writeErr(err_buf, err_cap, "invalid planar plane stride");
         return -1;
     }
     uint8_t *dstY = enc->inputBytes();
@@ -1248,6 +1256,53 @@ int solo_encode_i420(SoloEncoder *enc,
     return enc->finishFrame(force_key, out, err_buf, err_cap);
 }
 
+int solo_encode_i420(SoloEncoder *enc,
+                     const uint8_t *y, int y_stride,
+                     const uint8_t *u, int u_stride,
+                     const uint8_t *v, int v_stride,
+                     int force_key,
+                     SoloPacket *out,
+                     char *err_buf, size_t err_cap) {
+    if (enc && enc->fmt.extended()) {
+        writeErr(err_buf, err_cap, "I420 requires 8-bit 4:2:0");
+        return -1;
+    }
+    return solo_encode_planar(enc, y, y_stride, u, u_stride, v, v_stride, force_key, out, err_buf, err_cap);
+}
+
+int solo_encode_p010(SoloEncoder *enc,
+                     const uint8_t *y, int y_stride,
+                     const uint8_t *uv, int uv_stride,
+                     int force_key,
+                     SoloPacket *out,
+                     char *err_buf, size_t err_cap) {
+    if (!enc || !y || !uv || enc->fmt.depth != 10 || enc->fmt.chroma != 420 ||
+        y_stride < int(enc->width * 2) || uv_stride < int(enc->width * 2)) {
+        writeErr(err_buf, err_cap, "P010 requires 10-bit 4:2:0 and valid byte strides");
+        return -1;
+    }
+    const U w = enc->width, h = enc->height;
+    uint8_t *dst = enc->inputBytes();
+    auto store = [](uint8_t *to, const uint8_t *from) {
+        uint16_t v;
+        std::memcpy(&v, from, 2);
+        v >>= 6;
+        std::memcpy(to, &v, 2);
+    };
+    for (U row = 0; row < h; ++row)
+        for (U x = 0; x < w; ++x)
+            store(dst + 2 * (row * w + x), y + size_t(row) * y_stride + 2 * x);
+    dst += 2 * w * h;
+    for (U row = 0; row < h / 2; ++row)
+        for (U x = 0; x < w / 2; ++x) {
+            const uint8_t *pair = uv + size_t(row) * uv_stride + 4 * x;
+            uint8_t *u = dst + row * w + 2 * x;
+            store(u, pair);
+            store(u + w * h / 2, pair + 2);
+        }
+    return enc->finishFrame(force_key, out, err_buf, err_cap);
+}
+
 int solo_encode_nv12(SoloEncoder *enc,
                      const uint8_t *y, int y_stride,
                      const uint8_t *uv, int uv_stride,
@@ -1256,6 +1311,10 @@ int solo_encode_nv12(SoloEncoder *enc,
                      char *err_buf, size_t err_cap) {
     if (!enc || !y || !uv) {
         writeErr(err_buf, err_cap, "null argument");
+        return -1;
+    }
+    if (enc->fmt.extended()) {
+        writeErr(err_buf, err_cap, "input requires an 8-bit 4:2:0 encoder");
         return -1;
     }
     const U w = enc->width;
@@ -1297,6 +1356,10 @@ int solo_encode_yuy2(SoloEncoder *enc,
         writeErr(err_buf, err_cap, "null argument");
         return -1;
     }
+    if (enc->fmt.extended()) {
+        writeErr(err_buf, err_cap, "input requires an 8-bit 4:2:0 encoder");
+        return -1;
+    }
     const U w = enc->width;
     const U h = enc->height;
     const U cw = w / 2u;
@@ -1336,6 +1399,10 @@ int solo_encode_bgr24(SoloEncoder *enc,
                       char *err_buf, size_t err_cap) {
     if (!enc || !bgr) {
         writeErr(err_buf, err_cap, "null argument");
+        return -1;
+    }
+    if (enc->fmt.extended()) {
+        writeErr(err_buf, err_cap, "input requires an 8-bit 4:2:0 encoder");
         return -1;
     }
     const U w = enc->width;

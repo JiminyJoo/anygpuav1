@@ -79,8 +79,9 @@ uint pyrWord(uint base,uint level,ivec2 at){
 }
 // Shared by all search stages; at most one of them is live in a pipeline.
 const uint ME_REF=STAGE==S_COARSE?440u:STAGE==S_INTEGER?132u:1u;    // packed pixels
-const uint ME_SRC=STAGE==S_MIDDLE?64u:STAGE==S_COARSE?16u:STAGE==S_INTEGER?64u:1u;
+const uint ME_SRC=STAGE==S_MIDDLE?16u:STAGE==S_COARSE?16u:STAGE==S_INTEGER?64u:1u;
 shared uint mRef[ME_REF],mSrc[ME_SRC];
+shared uint mPick[STAGE==S_INTEGER?5u:1u];
 shared uint mBest,mCost[STAGE==S_INTEGER?224u:STAGE==S_MIDDLE?25u:STAGE==S_PARTITION?64u:1u];
 shared uint mVec[STAGE==S_PARTITION?64u:4u];
 
@@ -122,11 +123,11 @@ void middleSearch(){
     uint lane=gl_LocalInvocationID.x;
     ivec2 unit=ivec2(gl_WorkGroupID.xy),at=unit*4-2;
     uint cur=pyrBase(0u,0u),ref=pyrBase(1u,0u);
-    if(lane<64u)mSrc[lane]=uint(pyrPixel(cur,0u,at+ivec2(lane&7u,lane>>3)));
+    if(lane<16u)mSrc[lane]=pyrWord(cur,0u,at+ivec2((lane&1u)*4u,lane>>1));
     if(lane<25u)mCost[lane]=0u;
     barrier();
     const ivec2 AROUND[5]=ivec2[](ivec2(0,0),ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1));
-    // Seven candidates, nine lanes each; every lane sums a share of the window.
+    // Seven candidates, eight lanes each; every lane sums a share of the window.
     ivec2 quads=ivec2(QW,CELLS/STRIDE/4u);
     uint k=lane%8u,part=lane/8u;
     ivec2 v=ivec2(0);
@@ -139,25 +140,25 @@ void middleSearch(){
     }
     if(k<7u){
         uint sum=0u;
-        for(uint i=part*8u;i<part*8u+8u;i++)sum+=uint(abs(int(mSrc[i])-pyrPixel(ref,0u,at+v+ivec2(i&7u,i>>3))));
+        for(uint x=0u;x<2u;x++)sum+=sadWord(mSrc[part*2u+x],pyrWord(ref,0u,at+v+ivec2(x*4u,part)));
         atomicAdd(mCost[k],sum);
-        if(part==0u)mVec[0]=0u;
     }
     barrier();
     if(lane==0u){
         uint best=0xffffffffu,pick=0u;
         for(uint i=0u;i<7u;i++){uint c=mCost[i]*8u+(i==5u?0u:i==0u?1u:2u);if(c<best){best=c;pick=i;}}
         mBest=pick;
-        for(uint i=0u;i<25u;i++)mCost[i]=0u;
+
     }
     barrier();
+    if(lane<25u)mCost[lane]=0u;
     if(lane==mBest)mVec[0]=packMv(v);
     barrier();
     ivec2 centre=unpackMv(mVec[0]);
     for(uint t=lane;t<200u;t+=GX){
         uint c=t/8u,row=t&7u,sum=0u;
         ivec2 d=centre+ivec2(c%5u,c/5u)-2;
-        for(uint x=0u;x<8u;x++)sum+=uint(abs(int(mSrc[row*8u+x])-pyrPixel(ref,0u,at+d+ivec2(x,row))));
+        for(uint x=0u;x<2u;x++)sum+=sadWord(mSrc[row*2u+x],pyrWord(ref,0u,at+d+ivec2(x*4u,row)));
         atomicAdd(mCost[c],sum);
     }
     barrier();
@@ -169,8 +170,9 @@ void middleSearch(){
             if(c<best){best=c;sad=mCost[i];pick=centre+o;}
         }
         uint mean=32u,flat_=0u;
-        for(uint i=0u;i<64u;i++)mean+=mSrc[i];
-        for(uint i=0u;i<64u;i++)flat_+=uint(abs(int(mSrc[i])-int(mean>>6)));
+        for(uint i=0u;i<16u;i++)mean+=(mSrc[i]&0xff00ffu)+((mSrc[i]>>8)&0xff00ffu);
+        mean=((mean&65535u)+(mean>>16))>>6;
+        for(uint i=0u;i<16u;i++)flat_+=sadWord(mSrc[i],mean*0x1010101u);
         atomicAdd(a[CTRL+C_SAD],sad);
         atomicAdd(a[CTRL+C_FLAT],flat_);
         a[ME_MIDDLE+gl_WorkGroupID.y*UW+gl_WorkGroupID.x]=packMv(pick*4);
@@ -240,17 +242,26 @@ void integerSearch(){
         atomicAdd(mCost[o+1u],sadWord(mSrc[y*4u+2u],v.z)+sadWord(mSrc[y*4u+3u],v.w));
     }
     barrier();
-    if(lane<5u){
-        uint best=0xffffffffu,lambda=lambdaSAD(int(a[CTRL+C_DQ]));ivec2 pick=ivec2(0);
-        for(uint c=0u;c<count;c++){
-            ivec2 v=c>=grid?extra[c-grid]:centre+ivec2(c%square,c/square)-int(square/2u);
-            uint rate=min(min(mvBits((v-left)*4),mvBits((v-above)*4)),mvBits(v*4));
-            uint sum=lane<4u?mCost[c*4u+lane]:mCost[c*4u]+mCost[c*4u+1u]+mCost[c*4u+2u]+mCost[c*4u+3u];
-            uint cost=sum*256u+lambda*rate;
-            if(cost<best){best=cost;pick=v;}
+    // Each lane ranks one vector. Six low bits retain the original
+    // first-minimum tie break (at most 51 candidates).
+    if(lane<5u)mPick[lane]=0xffffffffu;
+    barrier();
+    if(lane<count){
+        ivec2 v=lane>=grid?extra[lane-grid]:centre+ivec2(lane%square,lane/square)-int(square/2u);
+        uint rate=min(min(mvBits((v-left)*4),mvBits((v-above)*4)),mvBits(v*4));
+        uint price=lambdaSAD(int(a[CTRL+C_DQ]))*rate,total=0u;
+        for(uint j=0u;j<4u;j++){
+            uint sum=mCost[lane*4u+j];total+=sum;
+            atomicMin(mPick[j],((sum*256u+price)<<6)|lane);
         }
+        atomicMin(mPick[4],((total*256u+price)<<6)|lane);
+    }
+    barrier();
+    if(lane<5u){
+        uint c=mPick[lane]&63u;
+        ivec2 pick=c>=grid?extra[c-grid]:centre+ivec2(c%square,c/square)-int(square/2u);
         uint o=ME_FULL+(unit.y*UW+unit.x)*FULL_WORDS+(lane==4u?0u:2u+2u*lane);
-        a[o]=packMv(pick);a[o+1u]=best>>4;
+        a[o]=packMv(pick);a[o+1u]=mPick[lane]>>10;
     }
 }
 
@@ -384,6 +395,49 @@ void refineStep(uvec2 cell,int step_,uint lambda){
     if(lane<16u)sRel[lane]=sWinner[sOwner[lane]];
     barrier();
 }
+// Straight half-pel neighbours never need a second interpolation pass.
+// The regular half-phase is symmetric: [1,-7,38,38,-7,1].
+uint halfPair(uint a0,uint a1,uint a2,uint a3,uint a4,uint a5){
+    const uint mask=0xff00ffu;
+    int v=int((a0&mask)+(a5&mask))-7*int((a1&mask)+(a4&mask))+38*int((a2&mask)+(a3&mask))+0x200020;
+    int lo=bitfieldExtract(v,0,16);
+    return uint(clamp(lo>>6,0,255))|(uint(clamp((v-lo)>>22,0,255))<<16);
+}
+uint halfWord(uint a0,uint a1,uint a2,uint a3,uint a4,uint a5){
+    return halfPair(a0,a1,a2,a3,a4,a5)|(halfPair(a0>>8,a1>>8,a2>>8,a3>>8,a4>>8,a5>>8)<<8);
+}
+void refineHalf(uvec2 cell,uint lambda){
+    uint lane=gl_LocalInvocationID.x;
+    sCost[lane]=0u;
+    barrier();
+    for(uint t=lane;t<256u;t+=GX){
+        uint c=t>>4,row=(t>>1)&7u,h=t&1u,b=sOwner[c];
+        if(sNext[b]==0u)continue;
+        uint base=c*56u+row*4u+h;
+        uint p0=sWin[base+12u],p4=sWin[base+13u],p8=sWin[base+14u];
+        uint p1=(p0>>8)|(p4<<24),p2=(p0>>16)|(p4<<16),p3=(p0>>24)|(p4<<8);
+        uint p5=(p4>>8)|(p8<<24),p6=(p4>>16)|(p8<<16);
+        uvec2 cc=cell+uvec2(c&3u,c>>2);
+        uint source=a[pixelWord(F_SRC,0u,cc.x*8u,cc.y*8u+row)+h];
+        atomicAdd(sCost[b*4u],sadWord(source,halfWord(p0,p1,p2,p3,p4,p5)));
+        atomicAdd(sCost[b*4u+1u],sadWord(source,halfWord(p1,p2,p3,p4,p5,p6)));
+        uint r[7];
+        [[unroll]] for(uint j=0u;j<7u;j++)r[j]=(sWin[base+4u*j]>>24)|(sWin[base+4u*j+1u]<<8);
+        atomicAdd(sCost[b*4u+2u],sadWord(source,halfWord(r[0],r[1],r[2],r[3],r[4],r[5])));
+        atomicAdd(sCost[b*4u+3u],sadWord(source,halfWord(r[1],r[2],r[3],r[4],r[5],r[6])));
+    }
+    barrier();
+    if(lane<16u && sNext[lane]!=0u){
+        for(uint k=0u;k<4u;k++){
+            uint cost=sCost[lane*4u+k]*256u+2u*lambda;
+            if(cost>=sBest[lane])continue;
+            sBest[lane]=cost;
+            sWinner[lane]=packMv(k<2u?ivec2(int(k)*8-4,0):ivec2(0,int(k)*8-20));
+        }
+    }
+    barrier();
+    if(lane<16u)sRel[lane]=sWinner[sOwner[lane]];
+}
 void subpelSearch(){
     uint lane=gl_LocalInvocationID.x;
     uvec2 cell=gl_WorkGroupID.xy*4u;
@@ -420,7 +474,7 @@ void subpelSearch(){
             sNext[lane]=sOwner[lane]==lane && cellInside(cell+uvec2(lane&3u,lane>>2)) && sBest[lane]>(quiet*64u<<(2u*sSize[lane]))?1u:0u;
         }
         barrier();
-        refineStep(cell,step_,lambda);
+        if(FAST)refineHalf(cell,lambda);else refineStep(cell,step_,lambda);
     }
     if(lane<16u)sMv[lane]=packMv(unpackMv(sMv[lane])+unpackMv(sRel[lane]));
     barrier();

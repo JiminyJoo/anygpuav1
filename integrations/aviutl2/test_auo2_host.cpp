@@ -32,6 +32,18 @@ std::vector<int16_t> g_pcm;
 int g_last_progress = -1;
 
 void *mock_get_video(int frame, DWORD format) {
+    if (format == 0x34364150u) {
+        static std::vector<uint16_t> rgba;
+        rgba.resize(size_t(g_w) * g_h * 4);
+        for (int y = 0; y < g_h; ++y) for (int x = 0; x < g_w; ++x) {
+            auto *p = rgba.data() + 4 * (y * g_w + x);
+            p[0] = uint16_t((x + frame) * 251);
+            p[1] = uint16_t(y * 409);
+            p[2] = uint16_t((x ^ y) * 191);
+            p[3] = 65535;
+        }
+        return rgba.data();
+    }
     if (format != 0x32595559u) // YUY2
         return nullptr;
     size_t y_bytes = size_t(g_w) * g_h;

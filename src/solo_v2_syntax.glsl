@@ -231,19 +231,29 @@ void interSyntax(uvec2 b,uvec2 local,uint n,uint idx){
     if(mode!=3)return;
     writeDelta(a[MV+idx],a[PRED+idx]);
 }
+#ifdef SOLO_EXT_FMT
+uint magnitude(uint at,uint x,uint y,uint n,uint rows){
+    return x>=n || y>=rows?0:uint(abs(int(a[at+y*n+x])));
+}
+#else
 uint magnitude(uint at,uint x,uint y,uint n){
     return x>=n || y>=n?0:uint(abs(int(a[at+y*n+x])));
 }
 uint coeffBase(uint idx,uint plane,uint side){
     return COEFF+idx*96+(plane==0?0:side*side*(plane+3)/4);
 }
+#endif
 // Index of each supported predictor in the compact CDF bank.
 uint modeSlot(uint mode){return mode<=2?mode:mode-6;}
 // Sum of the DC signs along both edges, set by coefficientHead().
 int dcSign;
 // Everything a transform block codes before its levels. Returns its EOB.
 uint coefficientHead(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
+#ifdef SOLO_EXT_FMT
+    uint type=uint(plane!=0),n=side>>sx(plane),sz=uint(findMSB(side>>sy(plane)))-2;
+#else
     uint type=uint(plane!=0),n=side>>type,sz=uint(findMSB(n))-2;
+#endif
     uint at=coeffBase(idx,plane,side),group=sz*2+type-1;
     uint eob=(a[EOB+idx]>>(10*plane))&1023,ctx=type*7;
     dcSign=0;
@@ -256,7 +266,11 @@ uint coefficientHead(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
             uint neighbor=leaf(pt),size=a[SHAPE+neighbor],weight=min(size,side/8);
             if(((a[EOB+neighbor]>>(10*plane))&1023)!=0){
                 nonzero=true;
+#ifdef SOLO_EXT_FMT
+                dcSign+=int(weight*(2u>>(axis==0?sy(plane):sx(plane))))*sign(int(a[coeffBase(neighbor,plane,size*8)]));
+#else
                 dcSign+=int(weight)*sign(int(a[coeffBase(neighbor,plane,size*8)]));
+#endif
             }
             j+=weight;
         }
@@ -281,7 +295,12 @@ uint coefficientHead(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
         }
     }
     int last=int(eob)-1,e=last==0?0:1+findMSB(last);
+#ifdef SOLO_EXT_FMT
+    if(rectangular(plane))sym(sz==1?Eob_Pt_32:sz==2?Eob_Pt_128:Eob_Pt_512,uint(e),4+2*sz);
+    else sym((sz==0?Eob_Pt_16:sz==1?Eob_Pt_64:sz==2?Eob_Pt_256:Eob_Pt_1024)+type*(sz==3?6:6+2*sz),uint(e),5+2*sz);
+#else
     sym((sz==0?Eob_Pt_16:sz==1?Eob_Pt_64:sz==2?Eob_Pt_256:Eob_Pt_1024)+type*(6+2*sz),uint(e),5+2*sz);
+#endif
     if(e>=2){
         uint rem=uint(last)-(1u<<(e-1));
         sym(Eob_Extra+group*9+e-2,rem>>(e-2),2);
@@ -289,6 +308,40 @@ uint coefficientHead(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
     }
     return eob;
 }
+#ifdef SOLO_EXT_FMT
+void levelTokens(uint at,uint n,uint group,int k,int last){
+    bool rect=rectangular(1-(group&1));
+    uint rows=rect?2*n:n;
+    uint pos=src[scanOffset(n,rect)+k],x=pos&(n-1),y=pos>>findMSB(n);
+    uint v=uint(abs(int(a[at+pos])));
+    uint r=magnitude(at,x+1,y,n,rows),bot=magnitude(at,x,y+1,n,rows),diag=magnitude(at,x+1,y+1,n,rows);
+    if(k==last){
+        uint c=k==0?0:k<=int(n*rows/8)?1:k<=int(n*rows/4)?2:3;
+        sym(Coeff_Base_Eob+(group*4+c)*2,min(v,3u)-1,3);
+    }else{
+        uint sum=min(3u,r)+min(3u,bot)+min(3u,diag)+min(3u,magnitude(at,x+2,y,n,rows))+min(3u,magnitude(at,x,y+2,n,rows));
+        uint c=pos==0?0:min(4u,(sum+1)/2)+(rect && y<2?11:x+y==1?1:x+y<4?6:21);
+        sym(Coeff_Base+(group*26+c)*2,min(3u,v),4);
+    }
+    if(v>=3){
+        uint c=min(6u,(r+bot+diag+1)/2)+(pos==0?0:max(x,y)<2?7:14);
+        for(uint i=3;i<=min(v,14u);i+=3)sym(Coeff_Br+(group*21+c)*2,min(v-i,3u),4);
+    }
+}
+void signTokens(uint at,uint n,uint type,int k){
+    int v=int(a[at+src[scanOffset(n,rectangular(type))+k]]);
+    if(v==0)return;
+    if(k==0)sym(Dc_Sign+type*3+(dcSign<0?1:dcSign>0?2:0),uint(v<0),2);
+    else bit1(uint(v<0));
+    if(abs(v)>=15)token(0x80000000u|uint(abs(v)-14));
+}
+void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
+    int last=int(coefficientHead(b,local,idx,plane,side))-1;
+    uint type=uint(plane!=0),n=side>>sx(plane),at=coeffBase(idx,plane,side),group=(uint(findMSB(side>>sy(plane)))-2)*2+type-1;
+    for(int k=last;k>=0;k--)levelTokens(at,n,group,k,last);
+    for(int k=0;k<=last;k++)signTokens(at,n,type,k);
+}
+#else
 void levelTokens(uint at,uint n,uint group,int k,int last){
     uint pos=src[scanTable(n)+k],x=pos&(n-1),y=pos>>findMSB(n);
     uint v=uint(abs(int(a[at+pos])));
@@ -319,6 +372,7 @@ void coefficients(uvec2 b,uvec2 local,uint idx,uint plane,uint side){
     for(int k=last;k>=0;k--)levelTokens(at,n,group,k,last);
     for(int k=0;k<=last;k++)signTokens(at,n,type,k);
 }
+#endif
 // Phase 11 spreads a block with many coefficients over a whole group: lanes
 // count the tokens of equal shares of the levels and signs, a prefix sum
 // places them, and the shares are then written independently. The header of
@@ -344,9 +398,17 @@ void heavyBlock(uint job,uint lane){
     uvec3 start=uvec3(0,2*eob.x,2*(eob.x+eob.y));
     uint total=start.z+2*eob.z,m=(total+63)/64,sum=0;
     for(uint e=lane*m;e<min(total,(lane+1)*m);e++){
+#ifdef SOLO_EXT_FMT
+        uint pl=e<start.y?0:e<start.z?1:2,i=e-start[pl],n=side>>sx(pl);
+#else
         uint pl=e<start.y?0:e<start.z?1:2,i=e-start[pl],n=side>>uint(pl!=0);
+#endif
         uint rank=i<eob[pl]?eob[pl]-1-i:i-eob[pl];
+#ifdef SOLO_EXT_FMT
+        uint v=uint(abs(int(a[coeffBase(idx,pl,side)+src[scanOffset(n,rectangular(pl))+rank]])));
+#else
         uint v=uint(abs(int(a[coeffBase(idx,pl,side)+src[scanTable(n)+rank]])));
+#endif
         uint tokens=i>=eob[pl]?uint(v!=0)+uint(v>=15):v<3?1:2+(min(v,14u)-3)/3;
         sum+=tokens;
         atomicAdd(planeTokens[pl],tokens);
@@ -363,12 +425,21 @@ void heavyBlock(uint job,uint lane){
     for(uint i=0;i<lane;i++)at+=share[i];
     for(uint e=lane*m;e<min(total,(lane+1)*m);e++){
         pl=e<start.y?0:e<start.z?1:2;
+#ifdef SOLO_EXT_FMT
+        uint i=e-start[pl],n=side>>sx(pl),type=uint(pl!=0),from=coeffBase(idx,pl,side);
+#else
         uint i=e-start[pl],n=side>>uint(pl!=0),type=uint(pl!=0),from=coeffBase(idx,pl,side);
+#endif
         uint base16=headCount[0]+(pl>0?headCount[1]:0)+(pl>1?headCount[2]:0);
         usedSymbols=at+base16;
         dcSign=signSum[pl];
+#ifdef SOLO_EXT_FMT
+        if(i<eob[pl])levelTokens(from,n,(uint(findMSB(side>>sy(pl)))-2)*2+type-1,int(eob[pl]-1-i),int(eob[pl])-1);
+        else signTokens(from,n,type,int(i-eob[pl]));
+#else
         if(i<eob[pl])levelTokens(from,n,(uint(findMSB(n))-2)*2+type-1,int(eob[pl]-1-i),int(eob[pl])-1);
         else signTokens(from,n,type,int(i-eob[pl]));
+#endif
         at=usedSymbols-base16;
     }
 }

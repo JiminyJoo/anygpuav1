@@ -13,22 +13,27 @@ README_TXT = """AnyGPU Solo AV1 - Plugins Package (Windows x64)
 
 Contents:
 1. obs-studio/
-   - anygpuav1_solo.dll, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin
-   Copy all 3 files into OBS Studio's 64-bit plugins folder (e.g.
+   - anygpuav1_solo.dll, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin,
+     solo_v2_ext.spv, av1_tables_v2_ext.bin
+   Copy all 6 files into OBS Studio's 64-bit plugins folder (e.g.
    C:\\Program Files\\obs-studio\\obs-plugins\\64bit\\ or
    %ProgramData%\\obs-studio\\plugins\\anygpuav1_solo\\bin\\64bit\\).
 
 2. aviutl2/
-   - anygpuav1_solo.auo2, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin
+   - anygpuav1_solo.auo2, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin,
+     solo_v2_ext.spv, av1_tables_v2_ext.bin
    Copy into AviUtl2's Plugins folder. For MP4/MKV + AAC output, also copy
    ffmpeg/ffmpeg.exe into the same folder (or ensure ffmpeg.exe is on PATH).
 
 3. ffmpeg/
-   - ffmpeg.exe, ffprobe.exe, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin
+   - ffmpeg.exe, ffprobe.exe, solo_v2.spv, solo_v2_dp4a.spv, av1_tables_v2.bin,
+     solo_v2_ext.spv, av1_tables_v2_ext.bin
+   Keep the accompanying runtime DLLs next to ffmpeg.exe and ffprobe.exe.
    Native FFmpeg build with -c:v anygpu_solo_av1 (MP4/MKV/IVF + AAC muxing).
 
 4. ffmpeg-source-patch/
-   - anygpu_solo_enc.c, apply_ffmpeg_patch.py, solo_api.h, solo_core.cpp
+   - anygpu_solo_enc.c, apply_ffmpeg_patch.py, solo_api.h, solo_core.cpp,
+     solo_accel.h, solo_format.h
    Source files for building FFmpeg/OBS integrations on Windows or Linux.
 
 5. docs/integrations.md
@@ -43,19 +48,29 @@ def main():
         (BUILD / "obs-solo" / "anygpuav1_solo.dll", "obs-studio/anygpuav1_solo.dll"),
         (BUILD / "solo_v2.spv", "obs-studio/solo_v2.spv"),
         (BUILD / "solo_v2_dp4a.spv", "obs-studio/solo_v2_dp4a.spv"),
+        (BUILD / "solo_v2_ext.spv", "obs-studio/solo_v2_ext.spv"),
+        (BUILD / "av1_tables_v2_ext.bin", "obs-studio/av1_tables_v2_ext.bin"),
         (BUILD / "av1_tables_v2.bin", "obs-studio/av1_tables_v2.bin"),
         # AviUtl2 plugin
         (BUILD / "aviutl2" / "anygpuav1_solo.auo2", "aviutl2/anygpuav1_solo.auo2"),
         (BUILD / "solo_v2.spv", "aviutl2/solo_v2.spv"),
         (BUILD / "solo_v2_dp4a.spv", "aviutl2/solo_v2_dp4a.spv"),
+        (BUILD / "solo_v2_ext.spv", "aviutl2/solo_v2_ext.spv"),
+        (BUILD / "av1_tables_v2_ext.bin", "aviutl2/av1_tables_v2_ext.bin"),
         (BUILD / "av1_tables_v2.bin", "aviutl2/av1_tables_v2.bin"),
         # FFmpeg native encoder build
         (BUILD / "ffmpeg-solo" / "ffmpeg.exe", "ffmpeg/ffmpeg.exe"),
         (BUILD / "ffmpeg-solo" / "ffprobe.exe", "ffmpeg/ffprobe.exe"),
+        *((BUILD / "ffmpeg-solo" / dll, "ffmpeg/" + dll)
+          for dll in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll", "SDL2.dll")),
         (BUILD / "solo_v2.spv", "ffmpeg/solo_v2.spv"),
         (BUILD / "solo_v2_dp4a.spv", "ffmpeg/solo_v2_dp4a.spv"),
+        (BUILD / "solo_v2_ext.spv", "ffmpeg/solo_v2_ext.spv"),
+        (BUILD / "av1_tables_v2_ext.bin", "ffmpeg/av1_tables_v2_ext.bin"),
         (BUILD / "av1_tables_v2.bin", "ffmpeg/av1_tables_v2.bin"),
         # Source & scripts for custom builds / Linux
+        (ROOT / "src" / "solo_format.h", "ffmpeg-source-patch/solo_format.h"),
+        (ROOT / "src" / "solo_accel.h", "ffmpeg-source-patch/solo_accel.h"),
         (ROOT / "src" / "solo_api.h", "ffmpeg-source-patch/solo_api.h"),
         (ROOT / "src" / "solo_core.cpp", "ffmpeg-source-patch/solo_core.cpp"),
         (ROOT / "integrations" / "ffmpeg" / "anygpu_solo_enc.c", "ffmpeg-source-patch/anygpu_solo_enc.c"),

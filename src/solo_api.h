@@ -49,20 +49,23 @@ typedef struct SoloDeviceInfo {
 typedef struct SoloConfig {
     uint32_t    device_index;
     uint32_t    width;        /* 64..1920, multiple of 64 */
-    uint32_t    height;       /* 8..1088, multiple of 8 */
+    uint32_t    height;       /* 8..1088, even for extended formats, multiple of 8 for 8-bit 420 */
     uint32_t    fps_num;      /* Frame rate numerator (default 60 if 0) */
     uint32_t    fps_den;      /* Frame rate denominator (default 1 if 0) */
     uint32_t    kbps;         /* Target bitrate in kbps (0 = fixed qindex mode, 1..100000 = CBR) */
     uint32_t    qindex;       /* Initial/fixed quantizer index 1..255 (default 160 if 0) */
     uint32_t    gop;          /* Keyframe interval in frames (default 120 if 0) */
     uint32_t    deadzone;     /* Quantization deadzone 32..128 (default 48 if 0) */
+    /* Occupy the previous alignment gap before flags on x64. */
+    uint16_t    bit_depth;    /* 0/8 or 10 */
+    uint16_t    chroma_format; /* 0/420, 422 or 444 */
     uint64_t    flags;        /* SOLO_FLAGS_* or SOLO_FLAGS_DEFAULT (Quality) */
     uint32_t    warmup;       /* Cold-start warmup frames (0..1000) */
     int32_t     queue_mode;   /* SoloQueueMode */
     int32_t     input_mode;   /* SoloInputMode */
     int32_t     range_coop;   /* SoloRangeCoop (-1=auto, 0=off, 1=on) */
     uint32_t    lanes;        /* 0 = auto, or 1..64 */
-    const char *asset_dir;    /* Optional dir containing solo_v2.spv & av1_tables_v2.bin */
+    const char *asset_dir;    /* Optional shader and table directory */
 } SoloConfig;
 
 typedef struct SoloPacket {
@@ -108,6 +111,23 @@ const char *solo_get_acceleration(const SoloEncoder *enc);
 
 /* Dynamically update target bitrate in kbps (0 = fixed qindex, 1..100000 = CBR). Returns 0 on success. */
 int solo_set_bitrate(SoloEncoder *enc, uint32_t kbps);
+
+/* Configured planar Y/U/V, byte strides. 10-bit words are LE, LSB aligned. */
+int solo_encode_planar(SoloEncoder *enc,
+                     const uint8_t *y, int y_stride,
+                     const uint8_t *u, int u_stride,
+                     const uint8_t *v, int v_stride,
+                     int force_key,
+                     SoloPacket *out,
+                     char *err_buf, size_t err_cap);
+
+/* Encode one P010 10-bit MSB aligned LE (BT.709 limited) frame. Returns 0 on success, -1 on error. */
+int solo_encode_p010(SoloEncoder *enc,
+                     const uint8_t *y, int y_stride,
+                     const uint8_t *uv, int uv_stride,
+                     int force_key,
+                     SoloPacket *out,
+                     char *err_buf, size_t err_cap);
 
 /* Encode one I420 8-bit (BT.709 limited) frame. Returns 0 on success, -1 on error. */
 int solo_encode_i420(SoloEncoder *enc,

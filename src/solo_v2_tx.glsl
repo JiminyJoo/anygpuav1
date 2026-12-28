@@ -2,6 +2,12 @@
 // zeros omitted. Four-wide edge chroma uses the short filter.
 // Shared memory limits how many groups run at once, so the prediction is
 // packed to bytes unless compound needs its signed intermediate values.
+#ifdef SOLO_EXT_FMT
+const uint TX_WORDS=wideStage?1024:stageID==0 || stageID>=13?256:1;
+shared int tx[TX_WORDS],prediction[TX_WORDS];
+shared uint ends[3],dcPred[3];
+int predicted(uint i){return prediction[i];}
+#else
 const uint TX_WORDS=wideStage?1536:stageID==0 || stageID>=13?384:1;
 shared int tx[TX_WORDS],prediction[compoundEnable!=0 || TX_WORDS==1?TX_WORDS:TX_WORDS/4];
 int predicted(uint i){return compoundEnable!=0?prediction[i]:(prediction[i>>2]>>(8*(i&3)))&255;}
@@ -30,6 +36,7 @@ uint bilinear(uint addr,uint stride,uint dx,uint dy){
     uint odd=((tl>>8)&mask)*c0+((tr>>8)&mask)*c1+((bl>>8)&mask)*c2+((br>>8)&mask)*c3;
     return (((even+0x200020u)>>6)&mask)|((((odd+0x200020u)>>6)&mask)<<8);
 }
+#endif
 // Horizontal pass includes the five halo rows needed by the vertical pass.
 // Maximum scratch is 32*37 + 2*16*21 signed values, two in each word. The
 // Phase 10 quantizer reuses it, one word per coefficient in scan order.
@@ -46,7 +53,10 @@ uint lineBase(uint pl,uint side){return pl==0?0:side*(side+HALO)+(pl-1)*(side/2)
 bool sharpMC=false;
 uvec2 packedTaps(int phase){
     uvec2 t=uvec2(0);
-    if(phase11()){
+#ifndef SOLO_EXT_FMT
+    if(phase11())
+#endif
+    {
         if(phase<8 && sharpMC)return sharpTaps(phase);
         [[unroll]] for(int k=0;k<6;k++)t[(k+1)>>2]|=uint((tap(phase,k)>>1)&255)<<(8*((k+1)&3));
         return t;
@@ -80,6 +90,9 @@ int filterEight(uint lo,uint hi,uvec2 taps){
 uvec2 polishTaps(int phase,bool sharp){sharpMC=sharp;return packedTaps(phase);}
 uint haloPitch(uint uv){return phase11()?(wideTx()?(uv==0?44:28):uv==0?28:20):wideTx()?(uv==0?40:24):uv==0?24:16;}
 uint haloBase(uint pl){if(phase11())return pl==0?0:wideTx()?44*39+(pl-1)*28*23:28*23+(pl-1)*20*15;if(wideTx())return pl==0?0:40*37+(pl-1)*24*21;return pl==0?0:24*21+(pl-1)*16*13;}
+#ifdef SOLO_EXT_FMT
+uint reconstructed(uint pos){return shared_a[nativeCurrent()+pos];}
+#else
 void horizontalMC(uvec2 b,uint side,ivec2 mv,uint lane){
     [[unroll]] for(uint pl=0;pl<3;pl++){
         uint uv=uint(pl!=0),n=side>>uv,pitch=haloPitch(uv);
@@ -168,6 +181,7 @@ uint reconstructed(uint pos){
     if(tilePass())return (shared_a[current()+pos/4]>>(8*(pos&3)))&255;
     return (a[current()+pos/4]>>(8*(pos&3)))&255;
 }
+#endif
 // Smooth predictor weights of all sizes; those of size n start at n - 4.
 shared uint smoothWeight[intraOnly?64:1];
 shared uint edges[64],corner,chosen;
@@ -205,6 +219,9 @@ int predictY(uint mode,uint n,uint i){
 const uint intraModes[7]=uint[](0,1,2,9,12,10,11);
 // The two edges use disjoint lanes. Each contributes one clipped
 // sample, independently of the causal order used by the entropy pass.
+#ifdef SOLO_EXT_FMT
+#include "solo_axes_ext.glsl"
+#else
 void intraDC(uvec2 b,uint side,uint lane){
     uint width=wideTx()?32:16,k=lane%(width*2);
     uint plane=k<width?0:k<width*3/2?1:2,uv=uint(plane!=0);
@@ -361,6 +378,7 @@ void intraDC(uvec2 b,uint side,uint lane){
     }
 }
 #include "solo_axes.glsl"
+#endif
 // Phase 7B hook. e = TL, TR, BL, BR squared residual energy (sample units).
 shared uint energy[4],txKind;
 uint chooseTxType(uvec4 e,uint side,bool isInter,uint mode,uint idx){
@@ -407,8 +425,6 @@ uint rdLambda(uint pl,uint rank){return pl!=0?CHROMA_LAMBDA:rank<6?2:rank<24?7:r
 // Gains are in 1/64 of a squared quantizer step, rates in 1/16 bit.
 // Provisional magnitudes sit in the low bits of tx, and scan-ordered scores
 // replace the consumed interpolation lines, to keep shared memory small.
-shared int chunkSum[96],groupSum[12];
-shared uint bestEnd[3],lastRank[3];
 // Rate of a zero / extra rate of the first nonzero magnitude and sign, by
 // position class (DC, x+y==1, x+y<4, rest) and neighbourhood magnitude 0..4.
 uint zeroRate(uint cls,uint mag){
@@ -420,6 +436,9 @@ uint firstRate(uint cls,uint mag){
     return mag<4?(v>>(8*mag))&255u:(cls==0?13u:cls==1?2u:cls==2?2u:3u);
 }
 uint positionClass(uint x,uint y){return x+y==0?0u:x+y==1?1u:x+y<4?2u:3u;}
+#ifndef SOLO_EXT_FMT
+shared int chunkSum[96],groupSum[12];
+shared uint bestEnd[3],lastRank[3];
 uint inverseScan(uint dim){return dim==32?Inv_Scan_32x32:dim==16?Inv_Scan_16x16:dim==8?Inv_Scan_8x8:Inv_Scan_4x4;}
 void quantize10(uint idx,uint side,uint lane,bool isInter){
     uint area=side*side,m=area/64,scale=frameScale();
@@ -523,6 +542,7 @@ void quantize10(uint idx,uint side,uint lane,bool isInter){
     }
     barrier();
 }
+#endif
 void transformBlock(uvec2 b,uint side,uint id,uint lane);
 void transform(uint id,uint lane){
     uvec2 b;
@@ -558,6 +578,9 @@ void transform(uint id,uint lane){
     }
     transformBlock(b,wideTx()?32:stageID==13?16:(stageID==14 || stageID==18)?8:span(b)*8,id,lane);
 }
+#ifdef SOLO_EXT_FMT
+#include "solo_v2_ext_tx.glsl"
+#else
 void transformBlock(uvec2 b,uint side,uint id,uint lane){
     const bool isInter=!intraStage();
     uint idx=cell(b),area=side*side;
@@ -744,6 +767,7 @@ void transformBlock(uvec2 b,uint side,uint id,uint lane){
         if(p.trace!=0 && !filters())h[RECON+pos]=word;
     }
 }
+#endif
 // Phase 11: one group codes all intra blocks of a tile in dependency order, so
 // the whole pass is one dispatch instead of one per tile-local diagonal.
 // Slots follow 32x32 units in raster order, then their quadrants. A quadrant in

@@ -40,8 +40,13 @@ void decodeInter(){
         uvec2 o=cell*planeCells(pl)+uvec2(r%w,r/w);
         uint b=blockAt(o/planeCells(pl)),word=0u;
         if((b&BLK_INTER)==0u)continue;
+        uint pred=(b&BLK_GOLD)!=0u?a[pixelWord(F_GOLD,pl,o.x,o.y)]:tPred[i>>2];
+        if((b&BLK_SKIP)!=0u){
+            a[pixelWord(F_REC,pl,o.x,o.y)]=pred;
+            continue;
+        }
         for(uint k=0u;k<4u;k++){
-            int v=(b&BLK_GOLD)!=0u?pixel(F_GOLD,pl,o.x+k,o.y):tPred[i+k];
+            int v=int((pred>>(8u*k))&255u);
             word|=uint(clamp(v+levelAt(pl,o.x+k,o.y),0,255))<<(8u*k);
         }
         a[pixelWord(F_REC,pl,o.x,o.y)]=word;

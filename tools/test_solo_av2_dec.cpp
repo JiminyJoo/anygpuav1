@@ -10,8 +10,9 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: test_solo_av2_dec INPUT.obu GPU OUTPUT.yuv|--discard|--download\n");
+    const bool queued = argc == 5 && !std::strcmp(argv[4], "--async");
+    if (argc != 4 && !queued) {
+        std::fprintf(stderr, "usage: test_solo_av2_dec INPUT.obu GPU OUTPUT.yuv|--discard|--download [--async]\n");
         return 2;
     }
     std::ifstream in(argv[1], std::ios::binary | std::ios::ate);
@@ -20,6 +21,7 @@ int main(int argc, char** argv) {
     in.seekg(0);
     if (!in.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()))) return 1;
     const bool discard = !std::strcmp(argv[3], "--discard");
+    if (queued && discard) return 2; // queued submissions always request readback
     const bool write = !discard && std::strcmp(argv[3], "--download");
     std::ofstream file;
     if (write) {
@@ -32,6 +34,17 @@ int main(int argc, char** argv) {
     unsigned count = 0;
     using Clock = std::chrono::steady_clock;
     auto begin = Clock::now(), ready = begin;
+    auto output = [&](const SoloAV2Image& im) {
+        if (write) {
+            for (int pl = 0; pl < 3; ++pl)
+                for (int y = 0; y < (im.height >> (pl ? 1 : 0)); ++y)
+                    file.write(reinterpret_cast<const char*>(im.data[pl] + y * im.stride[pl]), im.width >> (pl ? 1 : 0));
+            if (!file) return false;
+        }
+        if (++count == 1) ready = Clock::now();
+        return true;
+    };
+    unsigned submitted = 0;
     while (at < data.size()) {
         size_t len = 0;
         for (unsigned shift = 0;; shift += 7) {
@@ -45,18 +58,24 @@ int main(int argc, char** argv) {
         at += len;
         if (type != 16 && type != 28) continue;
         SoloAV2Image im{};
-        if (solo_av2_dec_frame(dec.get(), data.data() + start, at - start, discard ? nullptr : &im)) {
+        if (queued) {
+            int rc;
+            while ((rc = solo_av2_dec_submit(dec.get(), data.data() + start, at - start)) == 1) {
+                if (solo_av2_dec_receive(dec.get(), &im) || !output(im)) return 1;
+            }
+            if (rc < 0) return 1;
+            ++submitted;
+        } else if (solo_av2_dec_frame(dec.get(), data.data() + start, at - start, discard ? nullptr : &im)) {
             std::fprintf(stderr, "frame %u: %s\n", count, solo_av2_dec_error(dec.get()));
             return 1;
-        }
-        if (write) {
-            for (int pl = 0; pl < 3; ++pl)
-                for (int y = 0; y < (im.height >> (pl ? 1 : 0)); ++y)
-                    file.write(reinterpret_cast<const char*>(im.data[pl] + y * im.stride[pl]), im.width >> (pl ? 1 : 0));
-            if (!file) return 1;
-        }
+        } else if (!output(im)) return 1;
         start = at;
-        if (++count == 1) ready = Clock::now();
+    }
+    if (queued) {
+        SoloAV2Image im{};
+        while (count < submitted)
+            if (solo_av2_dec_receive(dec.get(), &im) || !output(im)) return 1;
+        if (solo_av2_dec_receive(dec.get(), &im) != 1) return 1;
     }
     if (at != start || !count) return 1;
     auto end = Clock::now();

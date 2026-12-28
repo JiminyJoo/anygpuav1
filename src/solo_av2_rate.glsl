@@ -1,5 +1,10 @@
 // Frame setup and rate control. The controller keeps one size model per frame
 // layer in the log domain: log2(bytes) = model + activity - slope * q.
+// A large uncompensated SAD relative to local contrast means that the
+// next picture cannot easily reuse fine detail from this one.
+bool unstablePrediction(){
+    return RDOQ && isInter() && a[CTRL+C_SAD]>a[CTRL+C_FLAT]/4u;
+}
 void setQuantizer(uint q){
     int dq=dqLookup(int(q));
     a[CTRL+C_QP]=q;a[CTRL+C_DQ]=uint(dq);
@@ -8,7 +13,7 @@ void setQuantizer(uint q){
     a[CTRL+C_SIDE]=uint(max(int(src[TABLE_SIDE+q])+16,0)>>5);
     // CDEF strengths grow with the quantizer step: primary << 2 | secondary.
     uint s=uint(dq)>>6;
-    a[CTRL+C_CDEF_Y]=min(s/5u,15u)*4u+min(s/15u,3u);
+    a[CTRL+C_CDEF_Y]=unstablePrediction()?min(s/8u,15u)*4u+min(s/24u,3u):min(s/5u,15u)*4u+min(s/15u,3u);
     a[CTRL+C_CDEF_UV]=min(s/24u,15u)*4u+min(s/80u,3u);
     a[CTRL+C_CDEF_DAMP]=min(3u+q/80u,6u);
 }
@@ -16,7 +21,11 @@ void setQuantizer(uint q){
 const uint LAYERS=5u,KEY_MODEL=665u;
 const int LAYER_Q[LAYERS]=int[](-27,-12,-6,0,6);
 uint layerOf(uint pos){return pos==0u?0u:(pos&15u)==0u?1u:(pos&3u)==0u?2u:(pos&1u)==0u?3u:4u;}
-int layerQuantizer(int base,uint layer){return clamp(base+LAYER_Q[layer],1,255);}
+int layerQuantizer(int base,uint layer){
+    int delta=LAYER_Q[layer];
+    if(unstablePrediction())delta=delta*2/3;
+    return clamp(base+delta,1,255);
+}
 
 // Base 2 logarithm with six fractional bits (piecewise linear), and its inverse.
 int logOf(uint v){
