@@ -77,7 +77,10 @@ def evaluate(ivf,ref,folder,frames,w,h,depth=8):
     path=dst.stem+'.vmaf.json'
     raw=[] if src.suffix.lower()=='.y4m' else [
         '-f','rawvideo','-pix_fmt',fmt,'-s',f'{w}x{h}','-framerate','60']
-    filt='[0:v]setpts=PTS-STARTPTS[d];[1:v]setpts=PTS-STARTPTS[r];[d][r]libvmaf=shortest=1:model=version=vmaf_v0.6.1:feature=name=psnr|name=float_ssim:log_fmt=json:log_path='+path+':n_threads=8'
+    # Raw YUV has no tags. Otherwise FFmpeg can silently route the reference
+    # through RGB to match the BT.709 tag on the decoded AV1 stream.
+    tag='' if src.suffix.lower()=='.y4m' else 'setparams=range=limited:colorspace=bt709:color_primaries=bt709:color_trc=bt709,'
+    filt='[0:v]'+tag+'setpts=PTS-STARTPTS[d];[1:v]'+tag+'setpts=PTS-STARTPTS[r];[d][r]libvmaf=shortest=1:model=version=vmaf_v0.6.1:feature=name=psnr|name=float_ssim:log_fmt=json:log_path='+path+':n_threads=8'
     sp.run(['ffmpeg','-v','error','-xerror','-c:v','libdav1d','-i',dst.resolve(),*raw,'-i',src.resolve(),'-lavfi',filt,'-frames:v',str(n),'-f','null','-'],check=True,cwd=folder)
     v=json.loads((folder/path).read_text())
     if len(v['frames'])!=n:raise RuntimeError('vmaf frame count')
