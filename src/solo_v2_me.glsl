@@ -17,7 +17,7 @@ void beginFrame(){
             q0=min(p.q,uint(clamp(212-int(clamp(bpk,800u,9000u))*13/1000,80,210)));
         }
         a[CTRL+5]=q0;a[CTRL+6]=0;a[CTRL+7]=0;
-        if(phase11())a[KEY_FLOOR]=0;
+        if(phase11()){a[KEY_FLOOR]=0;a[CTRL+56]=0;}
     }
     a[CTRL+4]=p.kbps==0?p.q:a[CTRL+5];
 }
@@ -39,6 +39,12 @@ void centerAQ(){
 void rateControl(){
     if(p.kbps==0)return;
     int q=int(a[CTRL+5]),budget=int((p.kbps*1000+240)/480);
+    // Above 720p a byte-driven controller collapses dissolves: hold one quality
+    // level across the GOP and steer it by the previous GOP's byte error.
+    if(phase11() && p.height>720){
+        a[CTRL+4]=uint(clamp(q-(p.frame==0?18:inter()?0:22),32,240));
+        return;
+    }
     if(phase10() && !inter()){
         int key=q-(p.frame==0?18:p.height<=720?-8:22);
         if(phase11() && p.height<=720)key=p.frame==0?q-6:max(key,min(int(a[KEY_FLOOR]),q+56));
@@ -86,7 +92,17 @@ void finishFrame(uint bytes){
         int target=5*budget/2;
         a[KEY_FLOOR]=uint(max(0,int(qp())+127*(int(bytes)-target)/(int(bytes)+target)));
     }
-    if(inter()){
+    if(phase11() && p.height>720){
+        // Update every 30 frames so long GOPs converge as fast as one-second ones.
+        uint win=min(p.gop,30u);
+        int acc=int(a[CTRL+56])+int(bytes);
+        if(p.frame%win==win-1){
+            int gb=budget*int(win);
+            a[CTRL+5]=uint(clamp(int(a[CTRL+5])+clamp((acc-gb)*24/max(gb,1),-8,8),32,255));
+            acc=0;
+        }
+        a[CTRL+56]=uint(acc);
+    }else if(inter()){
         // Amortize the extra three frame budgets across the GOP.
         int target=budget-budget*3/int(max(p.gop,6u))-clamp(debt/26,-budget/3,budget/3);
         int change=clamp((int(bytes)-target)*13/max(target,1),-9,18);
